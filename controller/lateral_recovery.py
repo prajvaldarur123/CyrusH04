@@ -1,0 +1,2091 @@
+"""
+Direction-Agnostic Lateral Push Recovery & Bilateral Post-Handoff Settling Module.
+
+Separates pure-physics lateral disturbance observation (LateralForceObserver) from
+the validated multi-stage lateral push recovery and post-handoff settling controller
+(LateralPushRecovery). All experimental recovery constants are isolated inside
+LateralRecoveryConfig so CyrusBalanceController remains clean and unmodified on
+quiet standing, sagittal pushes, small lateral pushes, and standup paths.
+"""
+
+from collections import deque
+from dataclasses import dataclass
+import math
+from typing import Callable, Optional, Tuple
+
+import mujoco
+import numpy as np
+
+
+@dataclass(frozen=True)
+class LateralRecoveryConfig:
+    """Frozen parameters for autonomous observation, lateral stepping, and post-HO settling."""
+
+    # --- Pure-Physics Lateral Force Observer (zero oracle access in production) ---
+    obs_lpf_tau_s: float = 0.012            # 1st-order LPF on Newton-2nd-law fy_ext_est
+    start_force_thresh_N: float = 75.0      # Autonomous start threshold (above <=60 N ankle/hip regime)
+    detect_persist_s: float = 0.012         # Continuous persistence above start threshold (6 ticks @ 500 Hz)
+    detect_vy_confirm_mps: float = 0.020    # CoM lateral velocity confirmation in push direction
+    lat_dominance_ratio: float = 1.50       # Require |fy_ext| >= ratio * |fx_ext| (protects sagittal)
+    onset_backtrack_force_N: float = 25.0   # Raw force threshold for onset backtracking
+    onset_ring_horizon_s: float = 0.120     # Ring buffer length for onset-time estimation
+    max_onset_comp_s: float = 0.080         # Maximum detection-delay compensation clamp
+    end_force_thresh_N: float = 15.0        # Push-termination observer magnitude threshold
+    end_persist_s: float = 0.024            # Push-termination persistence (12 ticks @ 500 Hz)
+    max_ctrl_dt_s: float = 0.005            # Gate autonomous lateral multi-step to >=200 Hz control loops
+
+    # --- Step 1 & Step 2 Sequence Timing (frozen M30 + M37 BASE_SEQ_PARAMS) ---
+    t_trig_s: float = 0.400                 # PRE_BRACE -> TRANSFER_1 relative to estimated push onset
+    T_trans_s: float = 0.020                # TRANSFER_1 duration
+    T_sw1_s: float = 0.190                  # SWING_1 duration
+    t_trail_start_s: float = 0.740          # M30_BASE -> TRAIL_PLACE relative to estimated push onset
+    T_trail_sw_s: float = 0.090             # TRAIL_PLACE swing duration
+    trail_hr_place_mag: float = 0.02        # Trailing hip-roll target at TRAIL_PLACE (signed -s*0.02)
+    trail_k_td: float = 0.42                # Trailing knee target at TRAIL_PLACE touchdown
+    t_xfer_min_s: float = 0.040             # Minimum TRANSFER_2 duration
+    fz_trail_req_N: float = 240.0           # Required trailing-foot load to lift Step-2 leg
+    T_step2_sw_s: float = 0.140             # SWING_2 duration
+    out_k_step2_pk: float = 1.60            # Step-2 swing peak knee flexion
+    out_k_step2_td: float = 0.22            # Step-2 swing touchdown knee flexion
+    out_hr_step2_sw_mag: float = 0.59       # Max Step-2 outward hip-roll abduction magnitude
+    trail_hr_sup_mag: float = 0.10          # Trailing support hip-roll magnitude (signed -s*0.10)
+    trail_k_sup: float = 0.38               # Trailing support knee target
+
+    # --- Adaptive Step-2 Reach (frozen R2Reach Approach 2) ---
+    adapt_vy_lo: float = -0.015
+    adapt_vy_hi: float = 0.105
+    adapt_u_lo_mag: float = 0.490
+    adapt_u_hi_mag: float = 0.590
+    adapt_ramp_frac: float = 0.0
+
+    # --- Post-Step-2 Contact Latch (frozen R2Reach-E) ---
+    latch_delay_s: float = 0.050
+    fz_contact_N: float = 40.0
+    stance_latch_loss_timeout_s: float = 0.020
+
+    # --- Trailing-Leg pkDrop Protection (frozen M56-B4d) ---
+    pkdrop_param: float = 0.05
+    pkdrop_air_delay_s: float = 0.080
+    pkdrop_air_fz_N: float = 10.0
+    pkdrop_air_persist_s: float = 0.020     # 10 ticks @ 500 Hz
+    pkdrop_land_fz_N: float = 40.0
+    pkdrop_ramp_in_s: float = 0.030
+    pkdrop_rel_T_s: float = 0.150
+
+    # --- Adaptive Braking & Handoff Readiness Gate (frozen M37 / M48 / M56-B4e) ---
+    vy_full_mps: float = 0.09
+    vy_zero_mps: float = 0.00
+    kv_in_hr: float = 0.70
+    kr_neut: float = 0.0
+    krd_neut: float = 0.0
+    u_neut_val: float = 0.0
+    y_tgt_lpf_tau_s: float = 0.10
+    vy_abs_thresh_mps: float = 0.05
+    roll_vel_abs_thresh_dps: float = 2.0
+    ds_hold_s: float = 0.050
+    blend_T_s: float = 0.60
+
+    # --- Post-Handoff Standing Protections (frozen M46 / M47 / M48 / M50 / M54) ---
+    eq_knees_ds_s: float = 0.050
+    eq_knees_T_s: float = 0.75
+    ap_eq_comp_gain: float = 0.50
+    kp_cop_y_scale: float = 1.00
+    kp_hip_cop_y_scale: float = 0.75
+    swing_debounce_s: float = 0.010         # 5 ticks @ 500 Hz
+    cop_resume_s: float = 0.016             # 8 ticks @ 500 Hz
+    cop_filt_tau_s: float = 0.016
+
+    # --- Stage 2a: G1 SYM100_POST + G3 Stepping-Ankle 3D FK Ramp ---
+    g1_g3_ramp_T_s: float = 1.50
+
+    # --- Stage 2b: G2_R1_PARA Pelvis-Roll Integral Trim ---
+    g2_ki: float = 1.6
+    g2_tau_leak_s: float = 20.0
+    g2_u_max_rad: float = 0.08
+    g2_settle_s: float = 0.150
+    g2_fz_min_N: float = 100.0
+    g2_rvel_max_rps: float = 0.12
+    g2_vy_max_mps: float = 0.04
+    g2_roll_max_rad: float = 0.09
+
+    # --- Stage 3 & 4: G3-L4 Roll-Gated Trailing-Ankle Flattening + LPF ---
+    g3l_enter_hold_s: float = 0.100
+    g3l_enter_roll_deg: float = 1.0
+    g3l_enter_rvel_rps: float = 0.08
+    g3l_enter_vy_mps: float = 0.020
+    g3l_enter_fz_N: float = 100.0
+    g3l_pre_roll_deg: float = 1.5
+    g3l_pre_rvel_rps: float = 0.16
+    g3l_pre_vy_mps: float = 0.040
+    g3l_seat_outz_mm: float = 1.5
+    g3l_seat_trq_Nm: float = 5.0
+    g3l_base_rate_dps: float = 8.0
+    g3l_seat_rate_dps: float = 10.0
+    g3l_emg_fz_N: float = 60.0
+    g3l_emg_roll_deg: float = 2.5
+    g3l_emg_persist_s: float = 0.020
+    g3l_emg_backoff_deg: float = 2.0
+    g3l_lpf_tau_s: float = 0.050
+    g3l_lpf_activate_outz_mm: float = 2.0
+    g3l_lpf_blend_out_s: float = 0.300
+
+    # --- G3-P2-B Lifecycle, Calm Retirement, Yield & Preemption (Rev 2.1) ---
+    retire_hold_s: float = 0.500            # Settled DS hold after Stage-4+LPF DONE before RELEASE_CLEANUP
+    retire_roll_deg: float = 0.50
+    retire_rvel_rps: float = 0.05
+    retire_vy_mps: float = 0.010
+    retire_fz_min_N: float = 150.0
+    retire_fy_max_N: float = 15.0
+    release_ramp_T_s: float = 0.300         # Cosine ramp for kp_hip_cop_y_scale: 0.75 -> 1.00
+    yield_slew_rate_dps: float = 30.0       # Grounded-leg nominal relaxation rate limit on emergency yield
+    same_side_mos_min_m: float = 0.060      # Directional MoS_dir >= +60 mm for passive wide-stance absorption
+    same_side_dmos_min_mps: float = -0.300  # Directional d(MoS_dir)/dt >= -300 mm/s (LPF)
+    same_side_mos_lpf_tau_s: float = 0.020
+    same_side_roll_max_deg: float = 4.0
+    same_side_fz_out_min_N: float = 100.0
+    same_side_fz_trail_min_N: float = 40.0
+    preempt_blend_refrac_s: float = 0.150   # Post-HO refractory before same-side preemption in HANDOFF_BLEND
+    preempt_opp_rec_persist_s: float = 0.024  # Reversal confirmation persistence during RECOVERY
+    preempt_slew_T_s: float = 0.020         # Smooth command slew when aborting HANDOFF_BLEND -> RECOVERY
+    stage2_defer_quiet_s: float = 0.100     # Sustained |fy_lpf| < 15 N required for deferred Stage-2a snapshot
+    stage2_defer_timeout_s: float = 1.500   # Max wait before forced Stage-2a snapshot / stability check
+
+
+def _rhp_smooth_td(s: float) -> float:
+    """Frozen M11-SmoothTD reference hip pitch trajectory for Step-1 swing."""
+    if s < 0.30:
+        return -0.30 - 0.45 * (0.5 * (1.0 - math.cos(math.pi * (s / 0.30))))
+    if s < 0.45:
+        return -0.75
+    a = 0.5 * (1.0 - math.cos(math.pi * ((s - 0.45) / 0.55)))
+    return -0.75 + 0.69 * (a ** 3)
+
+
+def _edge_distances(poly: np.ndarray, pt: np.ndarray):
+    """Signed inward distances from 2D point pt to each edge of CCW polygon poly."""
+    n = len(poly)
+    dists = []
+    for i in range(n):
+        a = poly[i]
+        b = poly[(i + 1) % n]
+        e = b - a
+        elen = float(np.linalg.norm(e))
+        if elen < 1e-12:
+            continue
+        inward = np.array([-e[1], e[0]], dtype=np.float64) / elen
+        dists.append(float(np.dot(pt - a, inward)))
+    return dists
+
+
+class LateralForceObserver:
+    """
+    Pure-physics external horizontal force observer using Newton's 2nd law:
+      F_ext_xy = m * a_com_xy - F_ground_xy
+    Zero oracle access to MuJoCo xfrc_applied or external push timestamps.
+    """
+
+    def __init__(self, total_mass: float, cfg: LateralRecoveryConfig):
+        self.total_mass = float(total_mass)
+        self.cfg = cfg
+        self.reset()
+
+    def reset(self):
+        self.prev_com_vel: Optional[np.ndarray] = None
+        self.fx_raw: float = 0.0
+        self.fy_raw: float = 0.0
+        self.fx_lpf: float = 0.0
+        self.fy_lpf: float = 0.0
+        self._detect_dir: int = 0
+        self._detect_streak_s: float = 0.0
+        self._end_streak_s: float = 0.0
+        self._history: deque = deque()
+
+    def update(
+        self,
+        sim_t: float,
+        dt: float,
+        com_vel: np.ndarray,
+        fx_ground: float,
+        fy_ground: float,
+    ) -> Tuple[float, float]:
+        """Updates raw and filtered external horizontal force estimates."""
+        if self.prev_com_vel is not None and dt > 1e-5:
+            ax = float(com_vel[0] - self.prev_com_vel[0]) / dt
+            ay = float(com_vel[1] - self.prev_com_vel[1]) / dt
+            self.fx_raw = self.total_mass * ax - float(fx_ground)
+            self.fy_raw = self.total_mass * ay - float(fy_ground)
+            alpha = 1.0 - math.exp(-dt / max(1e-4, self.cfg.obs_lpf_tau_s))
+            self.fx_lpf = (1.0 - alpha) * self.fx_lpf + alpha * self.fx_raw
+            self.fy_lpf = (1.0 - alpha) * self.fy_lpf + alpha * self.fy_raw
+        else:
+            self.fx_raw = 0.0
+            self.fy_raw = 0.0
+        self.prev_com_vel = np.array(com_vel[:2], dtype=np.float64)
+
+        self._history.append((float(sim_t), self.fy_raw, self.fy_lpf))
+        horizon = self.cfg.onset_ring_horizon_s
+        while len(self._history) > 2 and (sim_t - self._history[0][0]) > horizon:
+            self._history.popleft()
+
+        if abs(self.fy_lpf) <= self.cfg.end_force_thresh_N:
+            self._end_streak_s += max(0.0, dt)
+        else:
+            self._end_streak_s = 0.0
+
+        return self.fx_lpf, self.fy_lpf
+
+    def check_start_trigger(
+        self,
+        sim_t: float,
+        dt: float,
+        com_vel_y: float,
+        support_valid: bool,
+    ) -> Tuple[bool, int, float]:
+        """
+        Returns (triggered, step_dir, estimated_onset_t).
+        step_dir = -1 for -Y push (right steps out), +1 for +Y push (left steps out).
+        """
+        if not support_valid or dt <= 0.0 or dt > self.cfg.max_ctrl_dt_s:
+            self._detect_dir = 0
+            self._detect_streak_s = 0.0
+            return False, 0, sim_t
+
+        fy_mag = abs(self.fy_lpf)
+        fx_mag = abs(self.fx_lpf)
+        cand_dir = 1 if self.fy_lpf > 0.0 else (-1 if self.fy_lpf < 0.0 else 0)
+
+        lat_dominant = fy_mag >= self.cfg.lat_dominance_ratio * fx_mag
+        vel_confirmed = (cand_dir * com_vel_y) >= self.cfg.detect_vy_confirm_mps
+
+        if cand_dir != 0 and fy_mag >= self.cfg.start_force_thresh_N and lat_dominant and vel_confirmed:
+            if cand_dir == self._detect_dir:
+                self._detect_streak_s += dt
+            else:
+                self._detect_dir = cand_dir
+                self._detect_streak_s = dt
+        else:
+            self._detect_dir = 0
+            self._detect_streak_s = 0.0
+
+        if self._detect_streak_s >= self.cfg.detect_persist_s - 1e-9:
+            t_onset_est = self._estimate_onset_time(sim_t, cand_dir)
+            self._detect_streak_s = 0.0
+            return True, cand_dir, t_onset_est
+
+        return False, 0, sim_t
+
+    def _estimate_onset_time(self, sim_t: float, step_dir: int) -> float:
+        """Backtracks through the force ring buffer to estimate actual physical push onset."""
+        hist = list(self._history)
+        if not hist:
+            return sim_t
+
+        # Walk backward from detection tick to find the earliest continuous tick
+        # where raw/filtered force in the push direction crossed the onset threshold.
+        t_est = sim_t
+        raw_th = self.cfg.onset_backtrack_force_N
+        lpf_th = 0.5 * raw_th
+        for idx in range(len(hist) - 1, -1, -1):
+            t_i, fy_raw_i, fy_lpf_i = hist[idx]
+            if (step_dir * fy_raw_i) >= raw_th or (step_dir * fy_lpf_i) >= lpf_th:
+                t_est = t_i
+            else:
+                break
+
+        # Clamp detection-delay compensation within physically valid bounds
+        delay = float(np.clip(sim_t - t_est, 0.0, self.cfg.max_onset_comp_s))
+        return float(sim_t - delay)
+
+    @property
+    def push_ended(self) -> bool:
+        return self._end_streak_s >= self.cfg.end_persist_s - 1e-9
+
+
+class LateralPushRecovery:
+    """
+    Direction-agnostic lateral push recovery & bilateral post-handoff settling engine.
+
+    States:
+      - INACTIVE       : No-op; CyrusBalanceController runs completely unmodified.
+      - RECOVERY       : PRE_BRACE -> TRANSFER_1 -> SWING_1 -> LAND_DS
+                         (M30_BASE -> TRAIL_PLACE -> TRANSFER_2 -> SWING_2 -> LAND_2).
+      - HANDOFF_BLEND  : 0.60 s cosine blend from recovery commands into standing balance.
+      - POST_HO_SETTLE : M46 knee equalization + M47/M48/M50/M54 protections +
+                         Stage 2a (G1+G3) + Stage 2b (G2_R1_PARA) +
+                         Stage 3/4 (G3-L4 trailing-ankle flattening & LPF).
+    """
+
+    _LEG_SUFFIXES = ("hip_yaw", "hip_roll", "hip_pitch", "knee", "ankle_pitch", "ankle_roll")
+    _LEG_ACT_NAMES = (
+        "right_hip_yaw_act", "right_hip_roll_act", "right_hip_pitch_act",
+        "right_knee_act", "right_ankle_pitch_act", "right_ankle_roll_act",
+        "left_hip_yaw_act", "left_hip_roll_act", "left_hip_pitch_act",
+        "left_knee_act", "left_ankle_pitch_act", "left_ankle_roll_act",
+    )
+
+    def __init__(self, model: mujoco.MjModel, act_map: dict, cfg: Optional[LateralRecoveryConfig] = None):
+        self.model = model
+        self.act_map = dict(act_map)
+        self.cfg = cfg or LateralRecoveryConfig()
+
+        self.gravity = float(max(1e-3, -model.opt.gravity[2]))
+        self.total_mass = float(mujoco.mj_getTotalmass(model))
+        self.pelvis_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+        self.r_shin_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "right_shin")
+        self.l_shin_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "left_shin")
+        self.r_sole_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "right_sole")
+        self.l_sole_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "left_sole")
+        self.rf_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "right_foot_geom")
+        self.lf_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "left_foot_geom")
+        self.floor_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+        self.rf_bid = int(model.geom_bodyid[self.rf_gid]) if self.rf_gid >= 0 else -1
+        self.lf_bid = int(model.geom_bodyid[self.lf_gid]) if self.lf_gid >= 0 else -1
+        self._foot_half_sizes = tuple(float(v) for v in model.geom_size[self.rf_gid]) if self.rf_gid >= 0 else (0.145, 0.056, 0.015)
+
+        # Joint & actuator indices for both sides
+        self._jids = {
+            side: [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"{side}_{s}") for s in self._LEG_SUFFIXES]
+            for side in ("right", "left")
+        }
+        self._qadrs = {side: [int(model.jnt_qposadr[j]) for j in self._jids[side]] for side in ("right", "left")}
+        self._dofadrs = {side: [int(model.jnt_dofadr[j]) for j in self._jids[side]] for side in ("right", "left")}
+        self._act_ids = {
+            side: [int(self.act_map[f"{side}_{s}_act"]) for s in self._LEG_SUFFIXES]
+            for side in ("right", "left")
+        }
+        self._leg_act_ids = [int(self.act_map[nm]) for nm in self._LEG_ACT_NAMES]
+        self._leg_q_adrs = [int(model.jnt_qposadr[model.actuator_trnid[ai, 0]]) for ai in self._leg_act_ids]
+
+        self._lhr_jid = self._jids["left"][1]
+        self._rhr_jid = self._jids["right"][1]
+        self._lar_jid = self._jids["left"][5]
+        self._rar_jid = self._jids["right"][5]
+        self._w_hip = abs(
+            float(model.body_pos[model.jnt_bodyid[self._lhr_jid]][1] - model.body_pos[model.jnt_bodyid[self._rhr_jid]][1])
+        )
+
+        # Private scratch MjData for pure 3D FK flat-foot ankle calculation (never mutates live data)
+        self._d_fk = mujoco.MjData(model)
+        self._cf_buf = np.zeros(6, dtype=np.float64)
+
+        self.observer = LateralForceObserver(self.total_mass, self.cfg)
+        self.reset()
+
+    def reset(self):
+        """Resets recovery state machine, observer, and all post-handoff settling states."""
+        self.observer.reset()
+        self.mode: str = "INACTIVE"         # "INACTIVE", "RECOVERY", "HANDOFF_BLEND", "POST_HO_SETTLE", "RELEASE_CLEANUP"
+        self.stance_state: str = "NARROW"   # Explicit operating condition: "NARROW" (~0.22 m) or "WIDE" (~0.49 m)
+        self.step_dir: int = 0              # -1 (-Y push, right steps) or +1 (+Y push, left steps)
+        self.out_side: str = "right"
+        self.trail_side: str = "left"
+
+        # Immutable pre-recovery baseline nominal pose (captured once on first exit from INACTIVE(narrow))
+        self._base_nominal_pose: Optional[dict] = None
+        self._last_u_cmd: Optional[np.ndarray] = None
+
+        # Calm retirement, yield relaxation, preemption & deferred Stage-2a state (G3-P2-B Rev 2.1)
+        self._retire_streak_s: float = 0.0
+        self._release_elapsed_s: float = 0.0
+        self._release_kp_scale: float = 1.0
+        self._yield_relax_active: bool = False
+        self._mos_dir_prev: Optional[float] = None
+        self._mos_dir_prev_dir: int = 0
+        self._dmos_dir_filt: float = 0.0
+        self._preempt_opp_streak_s: float = 0.0
+        self._preempt_same_streak_s: float = 0.0
+        self._pending_preempt: Optional[Tuple[int, float]] = None
+        self._preempt_slew_u0: Optional[np.ndarray] = None
+        self._preempt_slew_elapsed: float = 0.0
+        self._stage2_defer_active: bool = False
+        self._stage2_defer_s: float = 0.0
+        self._stage2_quiet_s: float = 0.0
+        self._retire_count: int = 0
+        self._yield_count: int = 0
+        self._preempt_count: int = 0
+
+        # Test-harness-only parity overrides (always None in production autonomous mode)
+        self._parity_active: bool = False
+        self._parity_t_push_end: Optional[float] = None
+        self._parity_fy_fn: Optional[Callable[[float], float]] = None
+
+        # Recovery sequence state
+        self._t_onset: float = 0.0
+        self._t_detect: float = 0.0
+        self._phase: str = "PRE"
+        self._t_ph: float = 0.0
+        self._seq: str = "M30_BASE"
+        self._t_seq: float = 0.0
+        self._trail_k_t0: float = 0.35
+        self._out_k_t0: float = 0.35
+        self._out_k_land_ref: float = 1.23
+        self._int_y: float = 0.0
+        self._y_tgt_filt: Optional[float] = None
+        self._q_trail_t0 = np.zeros(6, dtype=np.float64)
+        self._q_out_t0 = np.zeros(6, dtype=np.float64)
+        self._trail_k_x0: float = 0.45
+        self._trail_hr_x0: float = 0.0
+
+        # Step-2 adaptive reach & contact latch
+        self._t_step2_lift: Optional[float] = None
+        self._t_step2_contact: Optional[float] = None
+        self._step2_q_hr0: float = 0.0
+        self._step2_vy_lift: float = 0.0
+        self._step2_alpha: float = 0.0
+        self._step2_u_tgt: float = 0.0
+        self._out_low_fz_s: float = 0.0
+        self._out_sustained_loss: bool = False
+
+        # Trailing-leg pkDrop protection
+        self._pk_air_s: float = 0.0
+        self._pk_trail_air: bool = False
+        self._pk_t_air0: float = 0.0
+        self._pk_trail_landed: bool = False
+        self._pk_t_land: float = 0.0
+        self._pk_peak_mag: float = -1e9
+
+        # Handoff gate & blend
+        self._ready_streak_s: float = 0.0
+        self._ready_qleg_win: list = []
+        self._t_ho: Optional[float] = None
+        self._u_out_hr_ho: Optional[float] = None
+        self._post_blend_ds_s: float = 0.0
+
+        # Post-HO M46/M47/M48/M54 state
+        self._contact_loss_s = {"right": 0.0, "left": 0.0}
+        self._single_sup_s: float = 0.0
+        self._held_lat_cop: Optional[np.ndarray] = None
+        self._cop_hold_active: bool = False
+        self._cop_resume_s_elapsed: float = -1.0
+        self._cop_cont_mode: str = "NORMAL"
+        self._knee_eq_t0: Optional[float] = None
+        self._knee_eq_rk0: float = 0.0
+        self._knee_eq_lk0: float = 0.0
+        self._knee_eq_tgt: float = 0.0
+        self._knee_eq_done: bool = False
+        self._ap_eq_k0: Optional[Tuple[float, float]] = None
+
+        # Post-HO G1/G3 + G2_R1_PARA + G3-L4 state
+        self._stage2_init: bool = False
+        self._g3_ramp_t0: float = 0.0
+        self._g3_lhr0: float = 0.0
+        self._g3_rhr0: float = 0.0
+        self._g3_lar0: float = 0.0
+        self._g3_rar0: float = 0.0
+        self._g3_lhr_tgt: float = 0.0
+        self._g3_rhr_tgt: float = 0.0
+        self._g3_lar_tgt: float = 0.0
+        self._g3_rar_tgt: float = 0.0
+        self._g2_u: float = 0.0
+        self._g2_settle_s: float = 0.0
+
+        self._g3l_cur_ar: float = 0.0
+        self._g3l_gate_s: float = 0.0
+        self._g3l_engaged: bool = False
+        self._g3l_seating: bool = False
+        self._g3l_done: bool = False
+        self._g3l_emg_l_s: float = 0.0
+        self._g3l_emg_r_s: float = 0.0
+        self._g3l_emg_roll_s: float = 0.0
+        self._g3l_pre_pauses: int = 0
+        self._g3l_emg_aborts: int = 0
+        self._g3l_start_t: Optional[float] = None
+        self._g3l_done_t: Optional[float] = None
+
+        self._lpf_state: str = "OFF"
+        self._lpf_delta_filt: float = 0.0
+        self._lpf_blend_s: float = 0.0
+        self._lpf_init_jump_deg: float = 0.0
+        self._lpf_max_blendout_du_deg: float = 0.0
+        self._lpf_prev_applied: Optional[float] = None
+
+        # Per-tick scratch values shared between pre_control and post_control
+        self._tick_u_trim: float = 0.0
+        self._tick_in_stage4: bool = False
+        self._tick_trail_out_z_mm: float = float("nan")
+        self._tick_dt: float = 0.0
+
+    # ------------------------------------------------------------------
+    # Status properties
+    # ------------------------------------------------------------------
+    @property
+    def is_inactive(self) -> bool:
+        return self.mode == "INACTIVE"
+
+    @property
+    def post_ho_armed(self) -> bool:
+        return self.mode in ("HANDOFF_BLEND", "POST_HO_SETTLE")
+
+    @property
+    def in_recovery_override(self) -> bool:
+        return self.mode in ("RECOVERY", "HANDOFF_BLEND")
+
+    @property
+    def yield_relax_active(self) -> bool:
+        return self._yield_relax_active
+
+    def record_last_ctrl(self, targets: np.ndarray):
+        """Records the latest clipped actuator command vector (model.nu) for smooth preemption slews."""
+        self._last_u_cmd = np.array(targets, dtype=np.float64, copy=True)
+
+    # ------------------------------------------------------------------
+    # Test-harness-only explicit parity entry (NOT used in production)
+    # ------------------------------------------------------------------
+    def arm_parity_mode(
+        self,
+        step_dir: int,
+        t_onset: float,
+        t_push_end: float,
+        fy_oracle_fn: Optional[Callable[[float], float]] = None,
+    ):
+        """
+        TEST-HARNESS ONLY: Arms lateral recovery with explicit onset/push-end timing
+        for exact trajectory parity comparisons against G3-L5 (-Y) and G3-L6 (+Y).
+        Production autonomous operation never calls this method.
+        """
+        if step_dir not in (-1, 1):
+            raise ValueError(f"step_dir must be -1 or +1, got {step_dir}")
+        self._activate(step_dir=step_dir, t_onset=float(t_onset), t_detect=float(t_onset))
+        self._parity_active = True
+        self._parity_t_push_end = float(t_push_end)
+        self._parity_fy_fn = fy_oracle_fn
+
+    # ------------------------------------------------------------------
+    # Pure MuJoCo contact & geometry helpers (self-contained)
+    # ------------------------------------------------------------------
+    def _measure_foot_forces_xy_z(self, data: mujoco.MjData):
+        """Returns (fx_l, fy_l, fz_l, fx_r, fy_r, fz_r, l_mask, r_mask) in world frame."""
+        fx_l = fy_l = fz_l = 0.0
+        fx_r = fy_r = fz_r = 0.0
+        l_cfz = {"TI": 0.0, "TO": 0.0, "HI": 0.0, "HO": 0.0}
+        r_cfz = {"TI": 0.0, "TO": 0.0, "HI": 0.0, "HO": 0.0}
+        cf = self._cf_buf
+
+        r_pos = data.geom_xpos[self.rf_gid]
+        r_R = data.geom_xmat[self.rf_gid].reshape(3, 3)
+        l_pos = data.geom_xpos[self.lf_gid]
+        l_R = data.geom_xmat[self.lf_gid].reshape(3, 3)
+
+        for ci in range(data.ncon):
+            con = data.contact[ci]
+            if con.geom1 == self.floor_gid:
+                sgn = 1.0
+                other = con.geom2
+            elif con.geom2 == self.floor_gid:
+                sgn = -1.0
+                other = con.geom1
+            else:
+                continue
+
+            mujoco.mj_contactForce(self.model, data, ci, cf)
+            rot_c = con.frame.reshape(3, 3)
+            f_w = sgn * (rot_c.T @ cf[:3])
+            if f_w[2] <= 1e-4:
+                continue
+
+            if other == self.lf_gid:
+                fx_l += float(f_w[0])
+                fy_l += float(f_w[1])
+                fz_l += float(f_w[2])
+                loc = l_R.T @ (con.pos - l_pos)
+                lbl = ("T" if loc[0] >= 0.0 else "H") + ("O" if loc[1] >= 0.0 else "I")
+                l_cfz[lbl] += float(f_w[2])
+            elif other == self.rf_gid:
+                fx_r += float(f_w[0])
+                fy_r += float(f_w[1])
+                fz_r += float(f_w[2])
+                loc = r_R.T @ (con.pos - r_pos)
+                lbl = ("T" if loc[0] >= 0.0 else "H") + ("I" if loc[1] >= 0.0 else "O")
+                r_cfz[lbl] += float(f_w[2])
+
+        l_mask = "+".join(k for k in ("TI", "TO", "HI", "HO") if l_cfz[k] > 1e-4) or "NONE"
+        r_mask = "+".join(k for k in ("TI", "TO", "HI", "HO") if r_cfz[k] > 1e-4) or "NONE"
+        return fx_l, fy_l, fz_l, fx_r, fy_r, fz_r, l_mask, r_mask
+
+    def _sole_outer_edge_z_mm(self, data: mujoco.MjData, side: str) -> float:
+        """Mean world Z height (mm) of the outer-edge corners (TO and HO) of the given foot."""
+        gid = self.lf_gid if side == "left" else self.rf_gid
+        pos = data.geom_xpos[gid]
+        R = data.geom_xmat[gid].reshape(3, 3)
+        hx, hy, hz = self._foot_half_sizes
+        sgn_y = +1.0 if side == "left" else -1.0  # left outer is +Y; right outer is -Y
+        z_to = float((pos + R @ np.array([+hx, sgn_y * hy, -hz], dtype=np.float64))[2]) * 1e3
+        z_ho = float((pos + R @ np.array([-hx, sgn_y * hy, -hz], dtype=np.float64))[2]) * 1e3
+        return 0.5 * (z_to + z_ho)
+
+    def _compute_theta_sym_from_stance(self, data: mujoco.MjData) -> float:
+        """Symmetric hip abduction half-angle from live left/right ankle stance & hip width."""
+        la = data.xanchor[self._lar_jid]
+        ra = data.xanchor[self._rar_jid]
+        lh = data.xanchor[self._lhr_jid]
+        rh = data.xanchor[self._rhr_jid]
+        dy_ank = float(la[1] - ra[1])
+        l_leg_l = float(np.linalg.norm((lh - la)[1:]))
+        l_leg_r = float(np.linalg.norm((rh - ra)[1:]))
+        l_leg = max(0.30, 0.5 * (l_leg_l + l_leg_r))
+        arg = float(np.clip((dy_ank - self._w_hip) / (2.0 * l_leg), 0.0, 0.90))
+        return float(np.arcsin(arg))
+
+    def _solve_flat_ankle_roll_3d(self, data: mujoco.MjData, lhr_tgt: float, rhr_tgt: float) -> Tuple[float, float]:
+        """Solves exact 3D flat-foot left/right ankle_roll angles for level pelvis (roll=0) via MuJoCo FK."""
+        def _solve_side(qadrs, gid, hr_val):
+            mujoco.mj_resetData(self.model, self._d_fk)
+            self._d_fk.qpos[2] = 0.85
+            for qa in qadrs:
+                self._d_fk.qpos[qa] = float(data.qpos[qa])
+            self._d_fk.qpos[qadrs[1]] = float(hr_val)
+            self._d_fk.qpos[qadrs[5]] = float(-hr_val)
+            for _ in range(2):
+                mujoco.mj_kinematics(self.model, self._d_fk)
+                R = self._d_fk.geom_xmat[gid].reshape(3, 3)
+                foot_roll_rad = float(np.arctan2(-R[1, 2], R[2, 2]))
+                self._d_fk.qpos[qadrs[5]] -= foot_roll_rad
+            return float(self._d_fk.qpos[qadrs[5]])
+
+        q_lar_flat = _solve_side(self._qadrs["left"], self.lf_gid, lhr_tgt)
+        q_rar_flat = _solve_side(self._qadrs["right"], self.rf_gid, rhr_tgt)
+        return q_lar_flat, q_rar_flat
+
+    # ------------------------------------------------------------------
+    # Activation, Cleanup, Preemption, Calm Retirement & Yield Helpers
+    # ------------------------------------------------------------------
+    def _capture_base_nominal_if_needed(self, ctrl):
+        """Captures the immutable pre-recovery narrow-stance nominal pose once."""
+        if ctrl is not None and self._base_nominal_pose is None:
+            self._base_nominal_pose = {k: float(v) for k, v in ctrl.nominal_pose.items()}
+
+    def _fold_post_ho_offsets_into_nominal(self, ctrl):
+        """
+        Atomically folds steady G2_R1_PARA trim and M54 ankle-pitch equalization
+        offset into ctrl.nominal_pose, then zeroes the runtime trim states.
+        Preserves identical pre-clip & post-clip actuator commands (zero jump).
+        """
+        if ctrl is not None:
+            if self._g2_u != 0.0:
+                u_t = float(self._g2_u)
+                ctrl.nominal_pose["left_hip_roll_act"] = float(ctrl.nominal_pose["left_hip_roll_act"] + u_t)
+                ctrl.nominal_pose["right_hip_roll_act"] = float(ctrl.nominal_pose["right_hip_roll_act"] + u_t)
+                ctrl.nominal_pose["left_ankle_roll_act"] = float(ctrl.nominal_pose["left_ankle_roll_act"] - u_t)
+                ctrl.nominal_pose["right_ankle_roll_act"] = float(ctrl.nominal_pose["right_ankle_roll_act"] - u_t)
+            if self._ap_eq_k0 is not None and self.cfg.ap_eq_comp_gain != 0.0:
+                d_rk = float(ctrl.nominal_pose["right_knee_act"]) - self._ap_eq_k0[0]
+                d_lk = float(ctrl.nominal_pose["left_knee_act"]) - self._ap_eq_k0[1]
+                ctrl.nominal_pose["right_ankle_pitch_act"] = float(
+                    ctrl.nominal_pose["right_ankle_pitch_act"] - self.cfg.ap_eq_comp_gain * d_rk
+                )
+                ctrl.nominal_pose["left_ankle_pitch_act"] = float(
+                    ctrl.nominal_pose["left_ankle_pitch_act"] - self.cfg.ap_eq_comp_gain * d_lk
+                )
+        self._g2_u = 0.0
+        self._g2_settle_s = 0.0
+        self._tick_u_trim = 0.0
+        self._ap_eq_k0 = None
+
+    def _clear_post_ho_runtime_state(self):
+        """Clears all M46/M47/M48/M54/G2/G3-L4/LPF/Stage-2a/retirement runtime fields."""
+        self._contact_loss_s = {"right": 0.0, "left": 0.0}
+        self._single_sup_s = 0.0
+        self._held_lat_cop = None
+        self._cop_hold_active = False
+        self._cop_resume_s_elapsed = -1.0
+        self._cop_cont_mode = "NORMAL"
+        self._knee_eq_t0 = None
+        self._knee_eq_done = False
+        self._ap_eq_k0 = None
+        self._post_blend_ds_s = 0.0
+        self._stage2_init = False
+        self._stage2_defer_active = False
+        self._stage2_defer_s = 0.0
+        self._stage2_quiet_s = 0.0
+        self._g2_u = 0.0
+        self._g2_settle_s = 0.0
+        self._g3l_gate_s = 0.0
+        self._g3l_engaged = False
+        self._g3l_seating = False
+        self._g3l_done = False
+        self._g3l_emg_l_s = 0.0
+        self._g3l_emg_r_s = 0.0
+        self._g3l_emg_roll_s = 0.0
+        self._lpf_state = "OFF"
+        self._lpf_delta_filt = 0.0
+        self._lpf_blend_s = 0.0
+        self._lpf_prev_applied = None
+        self._tick_u_trim = 0.0
+        self._tick_in_stage4 = False
+        self._tick_trail_out_z_mm = float("nan")
+        self._retire_streak_s = 0.0
+
+    def _compute_directional_mos_y(self, data: mujoco.MjData, st: dict, push_dir: int, dt: float) -> Tuple[float, float]:
+        """
+        Computes signed directional lateral stability margin along push_dir in {-1, +1}:
+          MoS_dir(+1) = y_max - cp_y  (+Y push)
+          MoS_dir(-1) = cp_y - y_min  (-Y push)
+        Positive when CP is inside the push-side BoS edge; d(MoS_dir)/dt < 0 when shrinking.
+        """
+        ys = []
+        for ci in range(data.ncon):
+            con = data.contact[ci]
+            if (con.geom1 == self.floor_gid and con.geom2 in (self.rf_gid, self.lf_gid)) or (
+                con.geom2 == self.floor_gid and con.geom1 in (self.rf_gid, self.lf_gid)
+            ):
+                ys.append(float(con.pos[1]))
+        com = st["com"]
+        vel = st["com_vel"]
+        omega0 = math.sqrt(self.gravity / max(float(com[2]), 0.20))
+        cp_y = float(com[1]) + float(vel[1]) / omega0
+        if not ys:
+            return -1.0, -10.0
+        mos_dir = (max(ys) - cp_y) if push_dir > 0 else (cp_y - min(ys))
+        if dt > 0.0 and self._mos_dir_prev is not None and self._mos_dir_prev_dir == push_dir:
+            raw_d = (mos_dir - self._mos_dir_prev) / dt
+            alpha = 1.0 - math.exp(-dt / max(self.cfg.same_side_mos_lpf_tau_s, 1e-4))
+            self._dmos_dir_filt = (1.0 - alpha) * self._dmos_dir_filt + alpha * raw_d
+        else:
+            self._dmos_dir_filt = 0.0
+        self._mos_dir_prev = mos_dir
+        self._mos_dir_prev_dir = push_dir
+        return mos_dir, self._dmos_dir_filt
+
+    def _same_side_stability_ok(self, data: mujoco.MjData, st: dict, push_dir: int, dt: float) -> bool:
+        """
+        All 4 mandatory Rev 2.1 passive-absorption stability gates for a same-side push
+        from a wide stance (signed directional MoS_dir, shrinkage rate, roll, support loads).
+        """
+        mos_dir, dmos_dir = self._compute_directional_mos_y(data, st, push_dir, dt)
+        pelvis_rot = data.xmat[self.pelvis_id].reshape(3, 3)
+        roll_deg = abs(math.degrees(float(np.arctan2(-pelvis_rot[1, 2], pelvis_rot[2, 2]))))
+        fz_out = float(st["fz_right"] if push_dir < 0 else st["fz_left"])
+        fz_trail = float(st["fz_left"] if push_dir < 0 else st["fz_right"])
+        return (
+            mos_dir >= self.cfg.same_side_mos_min_m
+            and dmos_dir >= self.cfg.same_side_dmos_min_mps
+            and roll_deg <= self.cfg.same_side_roll_max_deg
+            and fz_out >= self.cfg.same_side_fz_out_min_N
+            and fz_trail >= self.cfg.same_side_fz_trail_min_N
+        )
+
+    def _is_in_airborne_recovery_subphase(self) -> bool:
+        """True during active swing / transfer subphases where mid-air interruption is forbidden."""
+        if self.mode != "RECOVERY":
+            return False
+        if self._phase in ("TRANSFER_1", "SWING_1"):
+            return True
+        if self._phase == "LAND_DS" and self._seq in ("TRAIL_PLACE", "TRANSFER_2", "SWING_2"):
+            return True
+        return False
+
+    def _can_safely_launch_recovery(self, data: mujoco.MjData, st: dict, new_dir: int) -> bool:
+        """
+        4-part physical feasibility gate before launching RECOVERY(new_dir):
+          1. Support identification (fz_left, fz_right)
+          2. No airborne foot (fz_left >= 20 N and fz_right >= 20 N)
+          3. Interruptible subphase (never mid-air / mid-transfer)
+          4. Physical feasibility of new_dir (new stance load >= 80 N or DS support_valid,
+             upright torso |roll|<30d, |pitch|<25d, hip-roll abduction margin >= 0.05 rad)
+        """
+        if self._is_in_airborne_recovery_subphase():
+            return False
+        fz_l = float(st["fz_left"])
+        fz_r = float(st["fz_right"])
+        if fz_l < 20.0 or fz_r < 20.0:
+            return False
+        new_stance_fz = fz_l if new_dir < 0 else fz_r
+        if new_stance_fz < 80.0 and not bool(st["support_valid"]):
+            return False
+        rot = data.xmat[self.pelvis_id].reshape(3, 3)
+        roll_deg = abs(math.degrees(float(np.arctan2(-rot[1, 2], rot[2, 2]))))
+        pitch_deg = abs(math.degrees(float(np.arcsin(np.clip(-rot[2, 0], -0.99, 0.99)))))
+        if roll_deg >= 30.0 or pitch_deg >= 25.0:
+            return False
+        new_out = "right" if new_dir < 0 else "left"
+        hr_qa = self._qadrs[new_out][1]
+        hr_ai = self._act_ids[new_out][1]
+        q_hr = float(data.qpos[hr_qa])
+        lo, hi = float(self.model.actuator_ctrlrange[hr_ai, 0]), float(self.model.actuator_ctrlrange[hr_ai, 1])
+        avail = (q_hr - lo) if new_dir < 0 else (hi - q_hr)
+        if avail < 0.05:
+            return False
+        return True
+
+    def _retire_active_recovery_for_preempt(self, ctrl, from_blend: bool = False):
+        """
+        Clean Path-B retirement of any active recovery / blend / post-HO state prior to
+        launching a fresh RECOVERY(s_new). Never restarts an aborted cosine blend.
+        """
+        if self.mode in ("POST_HO_SETTLE", "RELEASE_CLEANUP"):
+            self._fold_post_ho_offsets_into_nominal(ctrl)
+        self._clear_post_ho_runtime_state()
+        self._release_elapsed_s = 0.0
+        self._release_kp_scale = 1.0
+        self._yield_relax_active = False
+        self._pending_preempt = None
+        self._preempt_opp_streak_s = 0.0
+        self._preempt_same_streak_s = 0.0
+        if from_blend and self._last_u_cmd is not None:
+            self._preempt_slew_u0 = self._last_u_cmd.copy()
+            self._preempt_slew_elapsed = 0.0
+        else:
+            self._preempt_slew_u0 = None
+            self._preempt_slew_elapsed = 0.0
+
+    def yield_to_balance(self, ctrl, data: mujoco.MjData, st: dict):
+        """
+        Path C Emergency Yield: invoked synchronously by balance.py's arbitration helper
+        on the EXACT tick ctrl.step_state leaves IDLE during POST_HO_SETTLE or RELEASE_CLEANUP.
+        Immediately surrenders ownership (0 ms conflict) while preserving smooth commands.
+        """
+        self._fold_post_ho_offsets_into_nominal(ctrl)
+        self._clear_post_ho_runtime_state()
+        self.mode = "INACTIVE"
+        self.stance_state = "WIDE"
+        self._release_elapsed_s = 0.0
+        self._release_kp_scale = 1.0
+        self._pending_preempt = None
+        self._preempt_opp_streak_s = 0.0
+        self._preempt_same_streak_s = 0.0
+        self._yield_count += 1
+        self.start_wide_stance_yield_relaxation(ctrl)
+
+    def start_wide_stance_yield_relaxation(self, ctrl):
+        """
+        Releases unloaded swing leg immediately to _base_nominal_pose and arms
+        rate-limited (<= 30 deg/s) grounded-leg nominal relaxation during balance.py stepping.
+        """
+        if ctrl is None or self._base_nominal_pose is None:
+            return
+        self._yield_relax_active = True
+        sw = getattr(ctrl, "swing_leg", None)
+        if sw in ("left", "right"):
+            for suf in self._LEG_SUFFIXES:
+                nm = f"{sw}_{suf}_act"
+                if nm in self._base_nominal_pose and nm in ctrl.nominal_pose:
+                    ctrl.nominal_pose[nm] = float(self._base_nominal_pose[nm])
+
+    def step_yield_nominal_relaxation(self, ctrl, dt: float):
+        """Rate-limited relaxation of grounded-leg nominal_pose back toward _base_nominal_pose."""
+        if not self._yield_relax_active or ctrl is None or self._base_nominal_pose is None:
+            self._yield_relax_active = False
+            return
+        max_step = math.radians(self.cfg.yield_slew_rate_dps) * max(dt, 0.0)
+        sw = getattr(ctrl, "swing_leg", None) if ctrl.step_state != "IDLE" else None
+        max_rem = 0.0
+        for side in ("right", "left"):
+            for suf in self._LEG_SUFFIXES:
+                nm = f"{side}_{suf}_act"
+                if nm not in self._base_nominal_pose or nm not in ctrl.nominal_pose:
+                    continue
+                tgt = float(self._base_nominal_pose[nm])
+                cur = float(ctrl.nominal_pose[nm])
+                if side == sw:
+                    ctrl.nominal_pose[nm] = tgt
+                else:
+                    diff = tgt - cur
+                    if abs(diff) <= max_step:
+                        ctrl.nominal_pose[nm] = tgt
+                    else:
+                        ctrl.nominal_pose[nm] = cur + math.copysign(max_step, diff)
+                        max_rem = max(max_rem, abs(tgt - ctrl.nominal_pose[nm]))
+        if max_rem <= 1e-6:
+            self._yield_relax_active = False
+            self.stance_state = "NARROW"
+
+    def _activate(self, step_dir: int, t_onset: float, t_detect: float, ctrl=None):
+        self._capture_base_nominal_if_needed(ctrl)
+        self.mode = "RECOVERY"
+        self.step_dir = int(step_dir)
+        self.out_side = "right" if self.step_dir < 0 else "left"
+        self.trail_side = "left" if self.step_dir < 0 else "right"
+        self._t_onset = float(t_onset)
+        self._t_detect = float(t_detect)
+        self._phase = "PRE"
+        self._t_ph = 0.0
+        self._seq = "M30_BASE"
+        self._t_seq = 0.0
+        self._int_y = 0.0
+        self._y_tgt_filt = None
+        self._t_step2_lift = None
+        self._t_step2_contact = None
+        self._out_low_fz_s = 0.0
+        self._out_sustained_loss = False
+        self._pk_air_s = 0.0
+        self._pk_trail_air = False
+        self._pk_trail_landed = False
+        self._pk_peak_mag = -1e9
+        self._ready_streak_s = 0.0
+        self._ready_qleg_win = []
+        self._t_ho = None
+        self._u_out_hr_ho = None
+        self._post_blend_ds_s = 0.0
+        self._stage2_init = False
+        self._stage2_defer_active = False
+        self._stage2_defer_s = 0.0
+        self._stage2_quiet_s = 0.0
+        self._retire_streak_s = 0.0
+        self._yield_relax_active = False
+
+    def observe_and_maybe_trigger(self, data: mujoco.MjData, st: dict, dt: float, step_state: str, ctrl=None):
+        """
+        Updates the pure-physics lateral force observer at every control tick and
+        executes the G3-P2-B Rev 2.1 start / safe-preemption state machine.
+        """
+        sim_t = float(data.time)
+        fx_l, fy_l, _, fx_r, fy_r, _, _, _ = self._measure_foot_forces_xy_z(data)
+        self.observer.update(sim_t, dt, st["com_vel"], fx_l + fx_r, fy_l + fy_r)
+
+        if self._parity_active:
+            return
+
+        # 1. INACTIVE (narrow or wide) with balance controller in IDLE
+        if self.mode == "INACTIVE" and step_state == "IDLE":
+            triggered, s_dir, t_onset_est = self.observer.check_start_trigger(
+                sim_t=sim_t,
+                dt=dt,
+                com_vel_y=float(st["com_vel"][1]),
+                support_valid=bool(st["support_valid"]),
+            )
+            if not triggered:
+                if self.stance_state == "WIDE" and self.step_dir != 0:
+                    self._compute_directional_mos_y(data, st, self.step_dir, dt)
+                return
+            if self.stance_state == "NARROW":
+                self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl)
+                return
+            # INACTIVE(wide): opposite-side immediate (w/ feasibility); same-side stability-gated
+            if s_dir == -self.step_dir:
+                if self._can_safely_launch_recovery(data, st, s_dir):
+                    self._preempt_count += 1
+                    self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
+                    self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl)
+            else:
+                if (not self._same_side_stability_ok(data, st, s_dir, dt)) and self._can_safely_launch_recovery(data, st, s_dir):
+                    self._preempt_count += 1
+                    self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
+                    self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl)
+            return
+
+        # 2. Active RECOVERY: safe subphase interruption & airborne pending-preempt protection
+        if self.mode == "RECOVERY":
+            opp_dir = -self.step_dir
+            fy_opp = opp_dir * float(self.observer.fy_lpf)
+            vy_opp = opp_dir * float(st["com_vel"][1])
+            lat_dom = abs(float(self.observer.fy_lpf)) >= self.cfg.lat_dominance_ratio * abs(float(self.observer.fx_lpf))
+            vy_req = 0.05 if self._phase == "PRE" else 0.08
+            if fy_opp >= self.cfg.start_force_thresh_N and lat_dom and vy_opp >= vy_req:
+                self._preempt_opp_streak_s += max(0.0, dt)
+            else:
+                self._preempt_opp_streak_s = 0.0
+
+            opp_confirmed = self._preempt_opp_streak_s >= self.cfg.preempt_opp_rec_persist_s - 1e-9
+            if opp_confirmed:
+                t_ons = self.observer._estimate_onset_time(sim_t, opp_dir)
+                if self._is_in_airborne_recovery_subphase():
+                    # NEVER interrupt mid-air: latch pending preemption for grounded touchdown
+                    self._pending_preempt = (opp_dir, t_ons)
+                elif self._can_safely_launch_recovery(data, st, opp_dir):
+                    self._preempt_count += 1
+                    self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
+                    self._activate(step_dir=opp_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl)
+                    return
+
+            # Execute latched pending preemption as soon as grounded touchdown is reached
+            if self._pending_preempt is not None and not self._is_in_airborne_recovery_subphase():
+                p_dir, p_ons = self._pending_preempt
+                if (p_dir * float(self.observer.fy_lpf)) >= 0.5 * self.cfg.start_force_thresh_N and self._can_safely_launch_recovery(data, st, p_dir):
+                    self._preempt_count += 1
+                    self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
+                    self._activate(step_dir=p_dir, t_onset=p_ons, t_detect=sim_t, ctrl=ctrl)
+                    return
+                elif (p_dir * float(self.observer.fy_lpf)) < self.cfg.retire_fy_max_N:
+                    self._pending_preempt = None
+            return
+
+        # 3. HANDOFF_BLEND, POST_HO_SETTLE, RELEASE_CLEANUP: safe preemption
+        if self.mode in ("HANDOFF_BLEND", "POST_HO_SETTLE", "RELEASE_CLEANUP") and step_state == "IDLE":
+            # Continuously update signed directional MoS_dir for same-side monitoring
+            self._compute_directional_mos_y(data, st, self.step_dir, dt)
+            fy_lpf = float(self.observer.fy_lpf)
+            fx_lpf = float(self.observer.fx_lpf)
+            lat_dom = abs(fy_lpf) >= self.cfg.lat_dominance_ratio * abs(fx_lpf)
+            com_vy = float(st["com_vel"][1])
+
+            # 3a. Opposite-side immediate preemption (subject to observer persist + feasibility gate)
+            opp_dir = -self.step_dir
+            vy_opp_min = 0.05 if self.mode == "HANDOFF_BLEND" else 0.04
+            if (opp_dir * fy_lpf) >= self.cfg.start_force_thresh_N and lat_dom and (opp_dir * com_vy) >= vy_opp_min:
+                self._preempt_opp_streak_s += max(0.0, dt)
+            else:
+                self._preempt_opp_streak_s = 0.0
+
+            if self._preempt_opp_streak_s >= self.cfg.detect_persist_s - 1e-9:
+                if self._can_safely_launch_recovery(data, st, opp_dir):
+                    t_ons = self.observer._estimate_onset_time(sim_t, opp_dir)
+                    from_blend = (self.mode == "HANDOFF_BLEND")
+                    self._preempt_count += 1
+                    self._retire_active_recovery_for_preempt(ctrl, from_blend=from_blend)
+                    self._activate(step_dir=opp_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl)
+                    return
+
+            # 3b. Same-side stability-gated preemption (all 4 gates must hold to absorb passively)
+            same_dir = self.step_dir
+            in_refrac = (
+                self.mode == "HANDOFF_BLEND"
+                and self._t_ho is not None
+                and (sim_t - self._t_ho) < self.cfg.preempt_blend_refrac_s - 1e-9
+            )
+            if (not in_refrac) and (same_dir * fy_lpf) >= self.cfg.start_force_thresh_N and lat_dom and (same_dir * com_vy) >= 0.08:
+                self._preempt_same_streak_s += max(0.0, dt)
+            else:
+                self._preempt_same_streak_s = 0.0
+
+            if self._preempt_same_streak_s >= self.cfg.detect_persist_s - 1e-9:
+                if (not self._same_side_stability_ok(data, st, same_dir, dt)) and self._can_safely_launch_recovery(data, st, same_dir):
+                    t_ons = self.observer._estimate_onset_time(sim_t, same_dir)
+                    from_blend = (self.mode == "HANDOFF_BLEND")
+                    self._preempt_count += 1
+                    self._retire_active_recovery_for_preempt(ctrl, from_blend=from_blend)
+                    self._activate(step_dir=same_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl)
+                    return
+
+    def apply_swing_debounce(self, st: dict, dt: float, step_state: str, fz_exit: float):
+        """
+        Frozen M47 10 ms contact-loss debounce on SWING trigger.
+        Active ONLY after lateral handoff (post_ho_armed). No-op otherwise.
+        """
+        if not self.post_ho_armed:
+            return
+        if st["fz_right"] <= fz_exit:
+            self._contact_loss_s["right"] += dt
+        else:
+            self._contact_loss_s["right"] = 0.0
+        if st["fz_left"] <= fz_exit:
+            self._contact_loss_s["left"] += dt
+        else:
+            self._contact_loss_s["left"] = 0.0
+
+        if st["support_valid"] and len(st["supporting_feet"]) == 1:
+            self._single_sup_s += dt
+        else:
+            self._single_sup_s = 0.0
+
+        if step_state == "IDLE" and st["support_valid"] and len(st["supporting_feet"]) == 1:
+            lost_side = "right" if st["supporting_feet"][0] == "left" else "left"
+            if self._contact_loss_s[lost_side] < self.cfg.swing_debounce_s - 1e-9:
+                st["mos_sagittal"] = float(max(st["mos_sagittal"], -0.045))
+                st["mos_coronal"] = float(max(st["mos_coronal"], -0.045))
+
+    def get_effective_kp_hip_cop_y(self, base_kp_hip_cop_y: float) -> float:
+        """
+        Returns M50 scaled hip-CoP gain when post_ho_armed, smooth cosine ramp during
+        RELEASE_CLEANUP (0.75 -> 1.00), and unmodified base gain when INACTIVE/RECOVERY.
+        """
+        if self.post_ho_armed:
+            return float(base_kp_hip_cop_y * self.cfg.kp_hip_cop_y_scale)
+        if self.mode == "RELEASE_CLEANUP":
+            return float(base_kp_hip_cop_y * self._release_kp_scale)
+        return float(base_kp_hip_cop_y)
+
+    # ------------------------------------------------------------------
+    # Pre-Control Hook (runs before balance.py Sections 2-5 compute u_bal)
+    # ------------------------------------------------------------------
+    def pre_control_update(self, ctrl, data: mujoco.MjData, st: dict, dt: float):
+        """
+        Updates nominal_pose targets during POST_HO_SETTLE and manages smooth
+        RELEASE_CLEANUP -> INACTIVE(wide) retirement.
+        Strictly a no-op when mode is INACTIVE or RECOVERY.
+        """
+        self._tick_u_trim = 0.0
+        self._tick_in_stage4 = False
+        self._tick_trail_out_z_mm = float("nan")
+        self._tick_dt = dt
+
+        # Smooth kp_hip_cop_y cosine ramp during RELEASE_CLEANUP (atomic fold already completed)
+        if self.mode == "RELEASE_CLEANUP":
+            if ctrl.step_state != "IDLE":
+                return
+            self._release_elapsed_s += max(0.0, dt)
+            s_rel = min(1.0, self._release_elapsed_s / max(self.cfg.release_ramp_T_s, 1e-6))
+            w_rel = 0.5 * (1.0 - math.cos(math.pi * s_rel))
+            self._release_kp_scale = float((1.0 - w_rel) * self.cfg.kp_hip_cop_y_scale + w_rel * 1.0)
+            if s_rel >= 1.0 - 1e-9:
+                self.mode = "INACTIVE"
+                self.stance_state = "WIDE"
+                self._release_kp_scale = 1.0
+                self._retire_count += 1
+            return
+
+        if not self.post_ho_armed or self._t_ho is None:
+            return
+
+        sim_t = float(data.time)
+        t_since_ho = sim_t - self._t_ho
+
+        # Transition HANDOFF_BLEND -> POST_HO_SETTLE once cosine blend finishes
+        if self.mode == "HANDOFF_BLEND" and t_since_ho >= self.cfg.blend_T_s - 1e-9:
+            self.mode = "POST_HO_SETTLE"
+
+        if t_since_ho < self.cfg.blend_T_s - 1e-9:
+            return
+
+        # Never mutate nominal_pose or settling state if balance.py is stepping
+        if ctrl.step_state != "IDLE":
+            return
+
+        # Track post-blend double-support streak for M46 knee equalization
+        if st["fz_left"] > 20.0 and st["fz_right"] > 20.0:
+            self._post_blend_ds_s += dt
+        else:
+            self._post_blend_ds_s = 0.0
+
+        # M46 Knee Equalization (50 ms DS -> 0.75 s cosine)
+        if self._knee_eq_t0 is None and self._post_blend_ds_s >= self.cfg.eq_knees_ds_s - 1e-9:
+            self._knee_eq_t0 = sim_t
+            self._knee_eq_rk0 = float(ctrl.nominal_pose["right_knee_act"])
+            self._knee_eq_lk0 = float(ctrl.nominal_pose["left_knee_act"])
+            self._knee_eq_tgt = 0.5 * (self._knee_eq_rk0 + self._knee_eq_lk0)
+        if self._knee_eq_t0 is not None and not self._knee_eq_done:
+            s_eq = min(1.0, max(0.0, (sim_t - self._knee_eq_t0) / max(self.cfg.eq_knees_T_s, 1e-6)))
+            ke_a = 0.5 * (1.0 - math.cos(math.pi * s_eq))
+            ctrl.nominal_pose["right_knee_act"] = float((1.0 - ke_a) * self._knee_eq_rk0 + ke_a * self._knee_eq_tgt)
+            ctrl.nominal_pose["left_knee_act"] = float((1.0 - ke_a) * self._knee_eq_lk0 + ke_a * self._knee_eq_tgt)
+            if s_eq >= 1.0 - 1e-9:
+                self._knee_eq_done = True
+
+        # Deferred Stage-2a snapshot guard (Rev 2.1 Sec. 6.4):
+        # If |fy_lpf| >= 15 N on POST_HO_SETTLE entry, wait for sustained 100 ms < 15 N (bounded by 1.5 s timeout).
+        # On all single pushes, |fy_lpf| < 15 N immediately -> zero delay, exact parity.
+        if not self._stage2_init and not self._parity_active:
+            fy_mag = abs(float(self.observer.fy_lpf))
+            if (not self._stage2_defer_active) and fy_mag >= self.cfg.retire_fy_max_N:
+                self._stage2_defer_active = True
+                self._stage2_defer_s = 0.0
+                self._stage2_quiet_s = 0.0
+            if self._stage2_defer_active:
+                self._stage2_defer_s += max(0.0, dt)
+                if fy_mag < self.cfg.retire_fy_max_N:
+                    self._stage2_quiet_s += max(0.0, dt)
+                else:
+                    self._stage2_quiet_s = 0.0
+                if (
+                    self._stage2_quiet_s < self.cfg.stage2_defer_quiet_s - 1e-9
+                    and self._stage2_defer_s < self.cfg.stage2_defer_timeout_s - 1e-9
+                ):
+                    return
+                self._stage2_defer_active = False
+
+        # Initialize Stage 2/3/4 geometry targets once at t_ho + blend_T (or after deferred quiet window)
+        if not self._stage2_init:
+            self._stage2_init = True
+            self._g3_ramp_t0 = sim_t
+            self._g3_lhr0 = float(ctrl.nominal_pose["left_hip_roll_act"])
+            self._g3_rhr0 = float(ctrl.nominal_pose["right_hip_roll_act"])
+            self._g3_lar0 = float(ctrl.nominal_pose["left_ankle_roll_act"])
+            self._g3_rar0 = float(ctrl.nominal_pose["right_ankle_roll_act"])
+
+            th_pb = self._compute_theta_sym_from_stance(data)
+            self._g3_lhr_tgt = float(+th_pb)
+            self._g3_rhr_tgt = float(-th_pb)
+            lar_flat, rar_flat = self._solve_flat_ankle_roll_3d(data, self._g3_lhr_tgt, self._g3_rhr_tgt)
+            self._g3_lar_tgt = float(lar_flat)
+            self._g3_rar_tgt = float(rar_flat)
+
+            self._g2_u = 0.0
+            self._g2_settle_s = 0.0
+
+            self._g3l_cur_ar = self._g3_lar0 if self.trail_side == "left" else self._g3_rar0
+            self._g3l_gate_s = 0.0
+            self._g3l_engaged = False
+            self._g3l_seating = False
+            self._g3l_done = False
+            self._g3l_emg_l_s = 0.0
+            self._g3l_emg_r_s = 0.0
+            self._g3l_emg_roll_s = 0.0
+            self._lpf_state = "OFF"
+            self._lpf_delta_filt = 0.0
+            self._lpf_blend_s = 0.0
+            self._lpf_prev_applied = None
+
+        # Stage 2a: G1 SYM100_POST hips + G3 geometric stepping-foot ankle nominal (1.50 s ramp)
+        s_r = min(1.0, max(0.0, (sim_t - self._g3_ramp_t0) / max(self.cfg.g1_g3_ramp_T_s, 1e-6)))
+        ctrl.nominal_pose["left_hip_roll_act"] = float((1.0 - s_r) * self._g3_lhr0 + s_r * self._g3_lhr_tgt)
+        ctrl.nominal_pose["right_hip_roll_act"] = float((1.0 - s_r) * self._g3_rhr0 + s_r * self._g3_rhr_tgt)
+        if self.out_side == "right":
+            ctrl.nominal_pose["right_ankle_roll_act"] = float((1.0 - s_r) * self._g3_rar0 + s_r * self._g3_rar_tgt)
+        else:
+            ctrl.nominal_pose["left_ankle_roll_act"] = float((1.0 - s_r) * self._g3_lar0 + s_r * self._g3_lar_tgt)
+
+        pelvis_rot = data.xmat[self.pelvis_id].reshape(3, 3)
+        roll_abs = float(np.arctan2(-pelvis_rot[1, 2], pelvis_rot[2, 2]))
+        omega_w = pelvis_rot @ data.qvel[3:6]
+        rvel = float(omega_w[0])
+        com_vy = float(st["com_vel"][1])
+        fz_l = float(st["fz_left"])
+        fz_r = float(st["fz_right"])
+
+        # Stage 2b: G2_R1_PARA pelvis-roll integral trim (naturally odd/symmetric in roll)
+        is_settled = (
+            ctrl.step_state == "IDLE"
+            and fz_l >= self.cfg.g2_fz_min_N
+            and fz_r >= self.cfg.g2_fz_min_N
+            and abs(rvel) <= self.cfg.g2_rvel_max_rps
+            and abs(com_vy) <= self.cfg.g2_vy_max_mps
+            and abs(roll_abs) <= self.cfg.g2_roll_max_rad
+        )
+        if is_settled:
+            self._g2_settle_s += dt
+        else:
+            self._g2_settle_s = 0.0
+
+        if dt > 0.0:
+            if self._g2_settle_s >= self.cfg.g2_settle_s - 1e-9:
+                u_i = self._g2_u * math.exp(-dt / self.cfg.g2_tau_leak_s)
+                at_hi = u_i >= self.cfg.g2_u_max_rad - 1e-9 and roll_abs > 0.0
+                at_lo = u_i <= -self.cfg.g2_u_max_rad + 1e-9 and roll_abs < 0.0
+                if not (at_hi or at_lo):
+                    u_i = float(np.clip(u_i + self.cfg.g2_ki * roll_abs * dt, -self.cfg.g2_u_max_rad, self.cfg.g2_u_max_rad))
+                self._g2_u = u_i
+            else:
+                self._g2_u *= math.exp(-dt / max(2.0, self.cfg.g2_tau_leak_s))
+        self._tick_u_trim = self._g2_u
+
+        # Stage 3 & 4: G3-L4 roll-gated soft trailing-ankle flattening
+        if s_r >= 1.0 - 1e-9:
+            self._tick_in_stage4 = True
+            trail_out_z = self._sole_outer_edge_z_mm(data, self.trail_side)
+            self._tick_trail_out_z_mm = trail_out_z
+            trail_ar_name = f"{self.trail_side}_ankle_roll_act"
+            trail_ar_ai = self.act_map[trail_ar_name]
+            trail_ar0 = self._g3_lar0 if self.trail_side == "left" else self._g3_rar0
+            trail_ar_tgt = self._g3_lar_tgt if self.trail_side == "left" else self._g3_rar_tgt
+            t_trail_ar = float(data.actuator_force[trail_ar_ai])
+            _, _, _, _, _, _, l_mask, r_mask = self._measure_foot_forces_xy_z(data)
+            l_lost = (l_mask == "NONE")
+            r_lost = (r_mask == "NONE")
+
+            enter_ok = (
+                ctrl.step_state == "IDLE"
+                and fz_l >= self.cfg.g3l_enter_fz_N
+                and fz_r >= self.cfg.g3l_enter_fz_N
+                and abs(roll_abs) <= math.radians(self.cfg.g3l_enter_roll_deg)
+                and abs(rvel) <= self.cfg.g3l_enter_rvel_rps
+                and abs(com_vy) <= self.cfg.g3l_enter_vy_mps
+            )
+            pre_hold_ok = (
+                ctrl.step_state == "IDLE"
+                and fz_l >= self.cfg.g3l_enter_fz_N
+                and fz_r >= self.cfg.g3l_enter_fz_N
+                and abs(roll_abs) <= math.radians(self.cfg.g3l_pre_roll_deg)
+                and abs(rvel) <= self.cfg.g3l_pre_rvel_rps
+                and abs(com_vy) <= self.cfg.g3l_pre_vy_mps
+            )
+
+            self._g3l_emg_l_s = (self._g3l_emg_l_s + dt) if (fz_l < self.cfg.g3l_emg_fz_N or l_lost) else 0.0
+            self._g3l_emg_r_s = (self._g3l_emg_r_s + dt) if (fz_r < self.cfg.g3l_emg_fz_N or r_lost) else 0.0
+            self._g3l_emg_roll_s = (self._g3l_emg_roll_s + dt) if (abs(roll_abs) > math.radians(self.cfg.g3l_emg_roll_deg)) else 0.0
+
+            emg_trip = (
+                ctrl.step_state != "IDLE"
+                or self._g3l_emg_l_s >= self.cfg.g3l_emg_persist_s - 1e-9
+                or self._g3l_emg_r_s >= self.cfg.g3l_emg_persist_s - 1e-9
+                or self._g3l_emg_roll_s >= self.cfg.g3l_emg_persist_s - 1e-9
+            )
+
+            if not self._g3l_engaged:
+                if enter_ok:
+                    self._g3l_gate_s += dt
+                    if self._g3l_gate_s >= self.cfg.g3l_enter_hold_s - 1e-9:
+                        self._g3l_engaged = True
+                        if self._g3l_start_t is None:
+                            self._g3l_start_t = sim_t
+                else:
+                    self._g3l_gate_s = 0.0
+            else:
+                if (not self._g3l_seating) and trail_out_z <= self.cfg.g3l_seat_outz_mm:
+                    self._g3l_seating = True
+                if self._g3l_seating:
+                    if emg_trip and not self._g3l_done:
+                        self._g3l_engaged = False
+                        self._g3l_seating = False
+                        self._g3l_gate_s = 0.0
+                        self._g3l_emg_l_s = self._g3l_emg_r_s = self._g3l_emg_roll_s = 0.0
+                        diff0 = trail_ar0 - self._g3l_cur_ar
+                        if abs(diff0) > 1e-9:
+                            self._g3l_cur_ar += math.copysign(min(abs(diff0), math.radians(self.cfg.g3l_emg_backoff_deg)), diff0)
+                        self._g3l_emg_aborts += 1
+                else:
+                    if (not pre_hold_ok) and (not self._g3l_done):
+                        self._g3l_engaged = False
+                        self._g3l_gate_s = 0.0
+                        self._g3l_pre_pauses += 1
+
+            if self._g3l_engaged and dt > 0.0:
+                in_grazing = self._g3l_seating and (abs(t_trail_ar) >= self.cfg.g3l_seat_trq_Nm)
+                rate_rps = math.radians(self.cfg.g3l_seat_rate_dps if in_grazing else self.cfg.g3l_base_rate_dps)
+                rem = trail_ar_tgt - self._g3l_cur_ar
+                self._g3l_cur_ar += float(np.clip(rem, -rate_rps * dt, rate_rps * dt))
+                if (not self._g3l_done) and abs(trail_ar_tgt - self._g3l_cur_ar) <= 1e-6:
+                    self._g3l_done = True
+                    self._g3l_done_t = sim_t
+
+            ctrl.nominal_pose[trail_ar_name] = float(self._g3l_cur_ar)
+
+            # Calm Retirement Gate (POST_HO_SETTLE -> RELEASE_CLEANUP -> INACTIVE(wide))
+            if (not self._parity_active) and self._g3l_done and self._lpf_state == "DONE":
+                retire_ok = (
+                    ctrl.step_state == "IDLE"
+                    and fz_l >= self.cfg.retire_fz_min_N
+                    and fz_r >= self.cfg.retire_fz_min_N
+                    and abs(roll_abs) <= math.radians(self.cfg.retire_roll_deg)
+                    and abs(rvel) <= self.cfg.retire_rvel_rps
+                    and abs(com_vy) <= self.cfg.retire_vy_mps
+                    and abs(float(self.observer.fy_lpf)) <= self.cfg.retire_fy_max_N
+                )
+                if retire_ok:
+                    self._retire_streak_s += max(0.0, dt)
+                else:
+                    self._retire_streak_s = 0.0
+
+                if self._retire_streak_s >= self.cfg.retire_hold_s - 1e-9:
+                    # Atomic bumpless fold of G2_R1_PARA + M54 into ctrl.nominal_pose (zero command jump)
+                    self._fold_post_ho_offsets_into_nominal(ctrl)
+                    self._clear_post_ho_runtime_state()
+                    self.mode = "RELEASE_CLEANUP"
+                    self.stance_state = "WIDE"
+                    self._release_elapsed_s = 0.0
+                    self._release_kp_scale = float(self.cfg.kp_hip_cop_y_scale)
+
+    # ------------------------------------------------------------------
+    # Post-Control Hook (runs after balance.py computes u_bal, before clamp)
+    # ------------------------------------------------------------------
+    def post_control_shape(
+        self,
+        ctrl,
+        data: mujoco.MjData,
+        st: dict,
+        targets: np.ndarray,
+        dt: float,
+        pelvis_roll: float,
+        roll_vel: float,
+        gesture_offsets: Optional[dict] = None,
+    ) -> np.ndarray:
+        """
+        Applies direction-agnostic recovery override (RECOVERY / HANDOFF_BLEND) or
+        post-handoff shaping (M48 CoP continuity, M54 ap_eq_comp, G3-L4 trailing-ankle LPF,
+        and G2_R1_PARA trim). Strictly a no-op when INACTIVE or RELEASE_CLEANUP.
+        """
+        if self.mode in ("INACTIVE", "RELEASE_CLEANUP"):
+            return targets
+
+        # 1. Active Recovery or Handoff Blend
+        if self.mode in ("RECOVERY", "HANDOFF_BLEND"):
+            u_bal = targets.copy()
+            targets = self._compute_recovery_commands(ctrl, data, st, u_bal, dt)
+            # If recovery just transitioned into HANDOFF_BLEND on this tick, also initialize held CoP
+            if self.post_ho_armed:
+                self._update_post_ho_cop_continuity(ctrl, st, targets, dt, pelvis_roll, roll_vel, gesture_offsets, apply_override=False)
+            return targets
+
+        # 2. POST_HO_SETTLE shaping
+        # 2a. M48 Brief-Loss CoP Continuity (<10 ms single-foot contact flicker)
+        self._update_post_ho_cop_continuity(ctrl, st, targets, dt, pelvis_roll, roll_vel, gesture_offsets, apply_override=True)
+
+        # 2b. M54 Ankle-Pitch Equalization Compensation (-0.50 * delta_knee_nom)
+        if self.cfg.ap_eq_comp_gain != 0.0 and ctrl.step_state == "IDLE":
+            if self._ap_eq_k0 is None:
+                self._ap_eq_k0 = (
+                    float(ctrl.nominal_pose["right_knee_act"]),
+                    float(ctrl.nominal_pose["left_knee_act"]),
+                )
+            d_rk = float(ctrl.nominal_pose["right_knee_act"]) - self._ap_eq_k0[0]
+            d_lk = float(ctrl.nominal_pose["left_knee_act"]) - self._ap_eq_k0[1]
+            for nm, dk in (("right_ankle_pitch_act", d_rk), ("left_ankle_pitch_act", d_lk)):
+                ai = self.act_map[nm]
+                targets[ai] = np.float32(float(targets[ai]) - self.cfg.ap_eq_comp_gain * dk)
+
+        # 2c. G3-L4 First-Order LPF on trailing ankle ONLY (tau=50ms, bumpless <=2mm, 300ms C1 blend-out)
+        if self._tick_in_stage4:
+            trail_ar_name = f"{self.trail_side}_ankle_roll_act"
+            ar_id = self.act_map[trail_ar_name]
+            nom_ar = float(ctrl.nominal_pose[trail_ar_name])
+            u_ar_bal = float(targets[ar_id])
+            delta_raw = u_ar_bal - nom_ar
+            delta_applied = delta_raw
+
+            if self._lpf_state == "OFF":
+                if self._g3l_engaged and self._tick_trail_out_z_mm <= self.cfg.g3l_lpf_activate_outz_mm:
+                    self._lpf_delta_filt = delta_raw
+                    self._lpf_state = "ACTIVE"
+                    delta_applied = self._lpf_delta_filt
+                    self._lpf_init_jump_deg = abs(math.degrees(delta_applied - delta_raw))
+            elif self._lpf_state == "ACTIVE":
+                alpha = 1.0 - math.exp(-dt / self.cfg.g3l_lpf_tau_s) if dt > 0.0 else 0.0
+                self._lpf_delta_filt = (1.0 - alpha) * self._lpf_delta_filt + alpha * delta_raw
+                delta_applied = self._lpf_delta_filt
+                if self._g3l_done:
+                    self._lpf_state = "BLEND_OUT"
+                    self._lpf_blend_s = 0.0
+            elif self._lpf_state == "BLEND_OUT":
+                alpha = 1.0 - math.exp(-dt / self.cfg.g3l_lpf_tau_s) if dt > 0.0 else 0.0
+                self._lpf_delta_filt = (1.0 - alpha) * self._lpf_delta_filt + alpha * delta_raw
+                self._lpf_blend_s += dt
+                s_b = min(1.0, self._lpf_blend_s / max(self.cfg.g3l_lpf_blend_out_s, 1e-6))
+                w_filt = 0.5 * (1.0 + math.cos(math.pi * s_b))
+                delta_applied = w_filt * self._lpf_delta_filt + (1.0 - w_filt) * delta_raw
+                if self._lpf_prev_applied is not None:
+                    self._lpf_max_blendout_du_deg = max(
+                        self._lpf_max_blendout_du_deg,
+                        abs(math.degrees(delta_applied - self._lpf_prev_applied)),
+                    )
+                if s_b >= 1.0 - 1e-9:
+                    self._lpf_state = "DONE"
+            else:
+                delta_applied = delta_raw
+
+            self._lpf_prev_applied = delta_applied
+            targets[ar_id] = np.float32(nom_ar + delta_applied)
+
+        # 2d. G2_R1_PARA 1:1 leg parallelogram trim (+u hips / -u ankles)
+        if self._tick_u_trim != 0.0:
+            u_t = self._tick_u_trim
+            targets[self.act_map["left_hip_roll_act"]] = np.float32(float(targets[self.act_map["left_hip_roll_act"]]) + u_t)
+            targets[self.act_map["right_hip_roll_act"]] = np.float32(float(targets[self.act_map["right_hip_roll_act"]]) + u_t)
+            targets[self.act_map["left_ankle_roll_act"]] = np.float32(float(targets[self.act_map["left_ankle_roll_act"]]) - u_t)
+            targets[self.act_map["right_ankle_roll_act"]] = np.float32(float(targets[self.act_map["right_ankle_roll_act"]]) - u_t)
+
+        return targets
+
+    # ------------------------------------------------------------------
+    # Internal: M48 CoP Continuity Helper
+    # ------------------------------------------------------------------
+    def _update_post_ho_cop_continuity(
+        self,
+        ctrl,
+        st: dict,
+        targets: np.ndarray,
+        dt: float,
+        pelvis_roll: float,
+        roll_vel: float,
+        gesture_offsets: Optional[dict],
+        apply_override: bool,
+    ):
+        if ctrl.step_state != "IDLE":
+            return
+
+        sup_feet = st["supporting_feet"]
+        sup_valid = bool(st["support_valid"])
+        cop_valid = bool(st["cop_valid"])
+        fz_total = float(st["fz_total"])
+
+        if sup_valid and ctrl._ctrl_support_center is not None and ctrl._cop_filt is not None:
+            support_center = ctrl._ctrl_support_center
+            cop_des = ctrl._last_cop_des
+            cop_fb_y = float((cop_des[1] - ctrl._cop_filt[1]) + ctrl.ki_cop_trim * ctrl._cop_trim[1])
+            fz_eff = max(250.0, fz_total) if cop_valid else (ctrl.total_mass * ctrl.gravity)
+            kp_ank_r_sum = max(
+                1.0,
+                float(ctrl.act_kp[self.act_map["right_ankle_roll_act"]] + ctrl.act_kp[self.act_map["left_ankle_roll_act"]]),
+            )
+            u_ff_roll = float(-(fz_eff / kp_ank_r_sum) * (cop_des[1] - support_center[1]) * 0.60)
+            kp_hip_eff = self.get_effective_kp_hip_cop_y(ctrl.kp_hip_cop_y)
+            kp_cop_eff = float(ctrl.kp_cop_y * self.cfg.kp_cop_y_scale)
+            cur_lat = np.array([
+                u_ff_roll - kp_cop_eff * cop_fb_y,
+                1.25 * (cop_des[1] - support_center[1]) + kp_hip_eff * cop_fb_y,
+                0.85 * (cop_des[1] - support_center[1]) + 0.35 * cop_fb_y,
+            ], dtype=np.float64)
+        else:
+            cur_lat = np.zeros(3, dtype=np.float64)
+
+        if not apply_override:
+            if sup_valid and len(sup_feet) == 2:
+                self._held_lat_cop = cur_lat.copy()
+            return
+
+        if sup_valid and len(sup_feet) == 2:
+            if self._cop_hold_active:
+                self._cop_hold_active = False
+                self._cop_resume_s_elapsed = 0.0
+            if 0.0 <= self._cop_resume_s_elapsed < self.cfg.cop_resume_s - 1e-9 and self._held_lat_cop is not None:
+                self._cop_resume_s_elapsed += dt
+                s_res = min(1.0, self._cop_resume_s_elapsed / max(1e-6, self.cfg.cop_resume_s))
+                w_res = 0.5 * (1.0 - math.cos(math.pi * s_res))
+                eff_lat = (1.0 - w_res) * self._held_lat_cop + w_res * cur_lat
+                self._cop_cont_mode = "RESUME"
+                if self._cop_resume_s_elapsed >= self.cfg.cop_resume_s - 1e-9:
+                    self._cop_resume_s_elapsed = -1.0
+            else:
+                eff_lat = cur_lat
+                self._held_lat_cop = cur_lat.copy()
+                self._cop_cont_mode = "NORMAL"
+        elif sup_valid and len(sup_feet) == 1:
+            lost_side = "right" if sup_feet[0] == "left" else "left"
+            loss_s = self._contact_loss_s[lost_side]
+            if (
+                (self._cop_hold_active or loss_s > 0.0)
+                and self._single_sup_s < self.cfg.swing_debounce_s - 1e-9
+                and loss_s < self.cfg.swing_debounce_s - 1e-9
+                and self._held_lat_cop is not None
+            ):
+                self._cop_hold_active = True
+                self._cop_resume_s_elapsed = -1.0
+                eff_lat = self._held_lat_cop
+                self._cop_cont_mode = "HOLD"
+            else:
+                self._cop_hold_active = False
+                self._cop_resume_s_elapsed = -1.0
+                eff_lat = cur_lat
+                self._cop_cont_mode = "SINGLE_SUP"
+        else:
+            self._cop_hold_active = False
+            self._cop_resume_s_elapsed = -1.0
+            eff_lat = cur_lat
+            self._cop_cont_mode = "AIR"
+
+        if self._cop_cont_mode in ("HOLD", "RESUME"):
+            sup_y = float(ctrl._ctrl_support_center[1]) if ctrl._ctrl_support_center is not None else float(st["support_center"][1])
+            com_err_y = float(st["com"][1] - sup_y)
+            com_vel_y = float(st["com_vel"][1])
+            cmd_roll = float(np.clip(eff_lat[0] - 0.12 * com_vel_y + ctrl.kp_roll * pelvis_roll + ctrl.kd_roll * roll_vel, -0.38, 0.38))
+            hip_r = float(np.clip(-2.0 * pelvis_roll - 0.18 * roll_vel + eff_lat[1], -0.45, 0.45))
+            waist_r = float(np.clip(-1.6 * pelvis_roll - 0.18 * roll_vel + eff_lat[2] + 1.2 * com_err_y + 0.18 * com_vel_y, -0.38, 0.38))
+            for nm, off in (
+                ("right_ankle_roll_act", cmd_roll),
+                ("left_ankle_roll_act", cmd_roll),
+                ("right_hip_roll_act", hip_r),
+                ("left_hip_roll_act", hip_r),
+                ("waist_roll_act", waist_r),
+            ):
+                ai = self.act_map[nm]
+                val = float(ctrl.nominal_pose.get(nm, 0.0)) + off
+                if gesture_offsets and nm in gesture_offsets:
+                    val += float(gesture_offsets[nm])
+                targets[ai] = np.float32(val)
+
+    # ------------------------------------------------------------------
+    # Internal: Direction-Agnostic Multi-Step Recovery State Machine
+    # ------------------------------------------------------------------
+    def _compute_recovery_commands(self, ctrl, data: mujoco.MjData, st: dict, u_bal: np.ndarray, dt: float) -> np.ndarray:
+        s = float(self.step_dir)  # -1.0 (-Y push, right steps) | +1.0 (+Y push, left steps)
+        out = self.out_side
+        trail = self.trail_side
+        sim_t = float(data.time)
+        t_el = sim_t - self._t_onset
+
+        u = u_bal.copy().astype(np.float64)
+
+        out_hy, out_hr, out_hp, out_k, out_ap, out_ar = self._act_ids[out]
+        tr_hy, tr_hr, tr_hp, tr_k, tr_ap, tr_ar = self._act_ids[trail]
+        out_q = self._qadrs[out]
+        tr_q = self._qadrs[trail]
+        out_d = self._dofadrs[out]
+        tr_d = self._dofadrs[trail]
+
+        fz_out = float(st["fz_right"] if out == "right" else st["fz_left"])
+        fz_trail = float(st["fz_left"] if trail == "left" else st["fz_right"])
+        out_sole_id = self.r_sole_id if out == "right" else self.l_sole_id
+        tr_sole_id = self.l_sole_id if trail == "left" else self.r_sole_id
+        out_shin_id = self.r_shin_id if out == "right" else self.l_shin_id
+        tr_shin_id = self.l_shin_id if trail == "left" else self.r_shin_id
+
+        rot = data.xmat[self.pelvis_id].reshape(3, 3)
+        roll_rad = float(np.arctan2(-rot[1, 2], rot[2, 2]))
+        pitch_rad = float(np.arcsin(np.clip(-rot[2, 0], -0.99, 0.99)))
+        roll_vel = float(data.qvel[3])
+        pitch_vel = float(data.qvel[4])
+        yaw_rad = float(np.arctan2(rot[1, 0], rot[0, 0]))
+        yaw_vel = float(data.qvel[5])
+
+        R_os = data.xmat[out_shin_id].reshape(3, 3)
+        ar_flat_out = float(np.clip(np.arcsin(np.clip(-R_os[2, 1], -0.99, 0.99)), -0.38, 0.38))
+        ap_flat_out = float(np.clip(np.arctan2(R_os[2, 0], max(R_os[2, 2], 1e-4)), -0.75, 0.75))
+
+        R_ts = data.xmat[tr_shin_id].reshape(3, 3)
+        ar_flat_tr = float(np.clip(np.arcsin(np.clip(-R_ts[2, 1], -0.99, 0.99)), -0.38, 0.38))
+        ap_flat_tr = float(np.clip(np.arctan2(R_ts[2, 0], max(R_ts[2, 2], 1e-4)), -0.75, 0.75))
+
+        # Step-1 constants (mirrored identically via s in {-1, +1})
+        t_trig = self.cfg.t_trig_s
+        T_trans = self.cfg.T_trans_s
+        T_sw = self.cfg.T_sw1_s
+        tr_k_sw, out_k_pk = 1.35, 1.80
+        out_hr_sw = s * 0.59
+        out_hr_ds = s * 0.56
+        out_ar_b = -s * 0.20
+        yoff, tr_k_ds = 0.14, 1.22
+        t_hold, t_ramp, s0, s1 = 0.050, 0.250, 0.60, 0.86
+        ramp_frac, s_coord, d_hp, d_k = 0.085 / 0.190, 0.65, -0.054, -0.018
+
+        out_hr_lo, out_hr_hi = (-0.59, 0.20) if s < 0.0 else (-0.20, 0.59)
+        tr_hr_lo, tr_hr_hi = (-0.55, 0.45) if s < 0.0 else (-0.45, 0.55)
+
+        if self._phase == "PRE":
+            u[tr_hy] = float(np.clip(-0.35 * yaw_rad - 0.06 * yaw_vel, -0.5, 0.5))
+            u[out_hy] = float(np.clip(-0.35 * yaw_rad - 0.06 * yaw_vel, -0.5, 0.5))
+            u[tr_ar] = float(np.clip(-s * 0.30 + 0.35 * roll_rad + 0.06 * roll_vel, -0.38, 0.38))
+            u[out_ar] = float(np.clip(-s * 0.30 + 0.35 * roll_rad + 0.06 * roll_vel, -0.38, 0.38))
+            u[tr_hr] = float(np.clip(+s * 0.15 + 0.65 * roll_rad + 0.08 * roll_vel, -0.55, 0.55))
+            u[out_hr] = float(np.clip(+s * 0.15 + 0.65 * roll_rad + 0.08 * roll_vel, -0.55, 0.55))
+
+        if self._phase == "PRE" and t_el >= t_trig - 1e-9:
+            self._phase, self._t_ph = "TRANSFER_1", 0.0
+            self._trail_k_t0 = float(data.qpos[tr_q[3]])
+            self._out_k_t0 = float(data.qpos[out_q[3]])
+
+        if self._phase == "TRANSFER_1":
+            self._t_ph += dt
+            s_p = min(1.0, self._t_ph / T_trans)
+            a = 0.5 * (1.0 - math.cos(math.pi * s_p))
+            tr_kc = float((1.0 - a) * self._trail_k_t0 + a * 0.50)
+            out_kc = float((1.0 - a) * self._out_k_t0 + a * 0.75)
+
+            u[tr_hy] = float(np.clip(-0.35 * yaw_rad - 0.08 * yaw_vel, -0.5, 0.5))
+            u[tr_hr] = float(np.clip(-s * 0.05 + 0.90 * roll_rad + 0.12 * roll_vel, -0.55, 0.55))
+            u[tr_k] = tr_kc
+            u[tr_hp] = float(np.clip(-0.5 * tr_kc + 0.9 * pitch_rad + 0.14 * pitch_vel, -1.30, 0.75))
+            u[tr_ap] = float(np.clip(-0.5 * tr_kc - 0.3 * pitch_rad - 0.04 * pitch_vel, -0.75, 0.75))
+            u[tr_ar] = float(np.clip(-s * 0.30 + 0.45 * roll_rad + 0.06 * roll_vel, -0.38, 0.38))
+
+            u[out_hy] = 0.0
+            u[out_hr] = float(s * 0.20 * a)
+            u[out_k] = out_kc
+            u[out_hp] = float(-0.5 * out_kc + 0.5 * pitch_rad)
+            u[out_ap] = float(-0.5 * out_kc)
+            u[out_ar] = 0.0
+
+            if s_p >= 1.0 - 1e-9:
+                self._phase, self._t_ph = "SWING_1", 0.0
+                self._trail_k_t0 = float(data.qpos[tr_q[3]])
+
+        elif self._phase in ("SWING_1", "LAND_DS"):
+            if self._phase == "SWING_1":
+                s_chk = min(1.0, (self._t_ph + dt) / T_sw)
+                if s_chk >= 1.0 - 1e-9 or (s_chk >= 0.80 - 1e-9 and fz_out >= self.cfg.fz_contact_N):
+                    self._phase, self._t_ph = "LAND_DS", 0.0
+                    self._out_k_land_ref = float(data.qpos[out_q[3]])
+
+            if self._phase == "SWING_1":
+                self._t_ph += dt
+                s_p = min(1.0, self._t_ph / T_sw)
+                tr_kc = float(self._trail_k_t0 + (tr_k_sw - self._trail_k_t0) * (0.5 * (1.0 - math.cos(math.pi * min(1.0, s_p / 0.80)))))
+
+                u[tr_hy] = float(np.clip(-0.35 * yaw_rad - 0.08 * yaw_vel, -0.5, 0.5))
+                u[tr_hr] = float(np.clip(-s * 0.05 + 0.90 * roll_rad + 0.12 * roll_vel, -0.55, 0.55))
+                u[tr_k] = tr_kc
+                u[tr_hp] = float(np.clip(-0.5 * tr_kc + 0.9 * pitch_rad + 0.14 * pitch_vel, -1.30, 0.75))
+                u[tr_ap] = float(np.clip(-0.5 * tr_kc - 0.3 * pitch_rad - 0.04 * pitch_vel, -0.75, 0.75))
+                u[tr_ar] = float(np.clip(-s * 0.25 + 0.45 * roll_rad + 0.06 * roll_vel, -0.38, 0.38))
+
+                if s_p < 0.65:
+                    a_up_k = 0.5 * (1.0 - math.cos(math.pi * (s_p / 0.30))) if s_p < 0.30 else 1.0
+                    ok = 0.65 + (out_k_pk - 0.65) * a_up_k
+                    ok_base = ok
+                else:
+                    a_dn_base = 0.5 * (1.0 - math.cos(math.pi * ((s_p - 0.65) / 0.35)))
+                    ok_base = out_k_pk * (1.0 - a_dn_base) + 0.12 * a_dn_base
+                    a_dn = 0.5 * (1.0 - math.cos(math.pi * min(1.0, (s_p - 0.65) / ramp_frac)))
+                    ok = out_k_pk * (1.0 - a_dn) + 0.12 * a_dn
+
+                ohp = _rhp_smooth_td(s_p)
+                if s_p >= s_coord:
+                    g_c = 0.5 * (1.0 - math.cos(math.pi * min(1.0, (s_p - s_coord) / max(1.0 - s_coord, 1e-6))))
+                    ohp += g_c * d_hp
+                    ok += g_c * d_k
+
+                a_hr = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s_p / 0.42)))
+                u[out_hy] = 0.0
+                u[out_hr] = float(a_hr * out_hr_sw)
+                u[out_k] = float(np.clip(ok, 0.03, 2.30))
+                u[out_hp] = float(np.clip(ohp + 0.6 * pitch_rad, -1.30, 0.75))
+
+                ap_sw = -0.45 * ok_base
+                ar_sw = -0.35 * (a_hr * out_hr_sw)
+                if s_p >= s0:
+                    bp = 0.5 * (1.0 - math.cos(math.pi * min(1.0, (s_p - s0) / max(s1 - s0, 1e-6))))
+                    u[out_ap] = float(np.clip((1.0 - bp) * ap_sw + bp * ap_flat_out, -0.75, 0.75))
+                else:
+                    u[out_ap] = float(np.clip(ap_sw, -0.75, 0.75))
+                if s_p >= 0.72:
+                    br = (s_p - 0.72) / 0.28
+                    u[out_ar] = float(np.clip((1.0 - br) * ar_sw + br * (ar_flat_out - s * 0.05), -0.38, 0.38))
+                else:
+                    u[out_ar] = float(np.clip(ar_sw, -0.38, 0.38))
+
+            elif self._phase == "LAND_DS":
+                self._t_ph += dt
+                com_x = float(st["com"][0])
+                com_vx = float(st["com_vel"][0])
+                com_y = float(st["com"][1])
+                com_vy = float(st["com_vel"][1])
+                tr_sx = float(data.site_xpos[tr_sole_id, 0])
+                out_sx = float(data.site_xpos[out_sole_id, 0])
+                tr_sy = float(data.site_xpos[tr_sole_id, 1])
+                out_sy = float(data.site_xpos[out_sole_id, 1])
+
+                # Track Step-2 contact confirmation (>= 30 ms after lift and fz_out >= 40 N)
+                if (
+                    self._seq in ("SWING_2", "LAND_2")
+                    and self._t_step2_contact is None
+                    and self._t_step2_lift is not None
+                    and sim_t >= self._t_step2_lift + 0.030 - 1e-9
+                    and fz_out >= self.cfg.fz_contact_N
+                ):
+                    self._t_step2_contact = sim_t
+
+                wt_tr = fz_trail / max(fz_trail + fz_out, 50.0)
+                x_tgt = wt_tr * tr_sx + (1.0 - wt_tr) * out_sx - 0.01
+                y_tgt_raw = (out_sy - s * yoff) if self._seq == "M30_BASE" else ((wt_tr * tr_sy + (1.0 - wt_tr) * out_sy) - s * 0.05)
+
+                if self._t_step2_contact is not None and self.cfg.y_tgt_lpf_tau_s > 0.0:
+                    if self._y_tgt_filt is None:
+                        self._y_tgt_filt = float(y_tgt_raw)
+                    alpha_y = dt / (self.cfg.y_tgt_lpf_tau_s + dt)
+                    self._y_tgt_filt = float(self._y_tgt_filt + alpha_y * (y_tgt_raw - self._y_tgt_filt))
+                    y_tgt = self._y_tgt_filt
+                else:
+                    self._y_tgt_filt = float(y_tgt_raw)
+                    y_tgt = y_tgt_raw
+
+                err_y = com_y - y_tgt
+                self._int_y = float(np.clip(self._int_y - 1.2 * err_y * dt, -0.35, +0.35))
+                py_lo, py_hi = (-1.6, +1.8) if s < 0.0 else (-1.8, +1.6)
+                push_y = float(np.clip(-5.0 * err_y - 2.0 * com_vy + self._int_y + 1.6 * roll_rad + 0.35 * roll_vel, py_lo, py_hi))
+                push_out = -s * push_y
+                push_x = float(np.clip(1.6 * pitch_rad + 0.25 * pitch_vel + 2.5 * (com_x - x_tgt) + 0.65 * com_vx, -0.7, +0.7))
+
+                # Stage transitions: M30_BASE -> TRAIL_PLACE -> TRANSFER_2 -> SWING_2 -> LAND_2
+                if self._seq == "M30_BASE" and t_el + dt >= self.cfg.t_trail_start_s - 1e-9:
+                    self._seq, self._t_seq = "TRAIL_PLACE", 0.0
+                    self._q_trail_t0 = np.array([data.qpos[qa] for qa in tr_q], dtype=np.float64)
+                elif self._seq == "TRAIL_PLACE":
+                    self._t_seq += dt
+                    if (self._t_seq >= 0.40 * self.cfg.T_trail_sw_s - 1e-9 and fz_trail >= self.cfg.fz_contact_N) or (
+                        self._t_seq >= self.cfg.T_trail_sw_s + 0.040 - 1e-9
+                    ):
+                        self._seq, self._t_seq = "TRANSFER_2", 0.0
+                        self._trail_k_x0 = float(data.qpos[tr_q[3]])
+                        self._trail_hr_x0 = float(data.qpos[tr_q[1]])
+                elif self._seq == "TRANSFER_2":
+                    self._t_seq += dt
+                    if self._t_seq >= self.cfg.t_xfer_min_s - 1e-9 and (
+                        fz_trail >= self.cfg.fz_trail_req_N or self._t_seq >= self.cfg.t_xfer_min_s + 0.060 - 1e-9
+                    ):
+                        self._seq, self._t_seq = "SWING_2", 0.0
+                        self._q_out_t0 = np.array([data.qpos[qa] for qa in out_q], dtype=np.float64)
+                        self._t_step2_lift = sim_t + dt
+                        # Adaptive Step-2 reach (Approach 2, direction-agnostic)
+                        self._step2_q_hr0 = float(data.qpos[out_q[1]])
+                        mujoco.mj_subtreeVel(self.model, data)
+                        self._step2_vy_lift = s * float(data.subtree_linvel[0][1])
+                        lo_v, hi_v = self.cfg.adapt_vy_lo, self.cfg.adapt_vy_hi
+                        self._step2_alpha = float(np.clip((self._step2_vy_lift - lo_v) / max(hi_v - lo_v, 1e-6), 0.0, 1.0))
+                        u_mag = (1.0 - self._step2_alpha) * self.cfg.adapt_u_lo_mag + self._step2_alpha * self.cfg.adapt_u_hi_mag
+                        self._step2_u_tgt = s * u_mag
+                elif self._seq == "SWING_2":
+                    self._t_seq += dt
+                    s2 = min(1.0, self._t_seq / self.cfg.T_step2_sw_s)
+                    if (s2 >= 0.65 - 1e-9 and fz_out >= self.cfg.fz_contact_N) or (s2 >= 1.0 - 1e-9):
+                        self._seq, self._t_seq = "LAND_2", 0.0
+                        self._out_k_land_ref = float(data.qpos[out_q[3]])
+                        if self._t_step2_contact is None and fz_out >= self.cfg.fz_contact_N:
+                            self._t_step2_contact = sim_t
+                elif self._seq == "LAND_2":
+                    self._t_seq += dt
+
+                # Default M30 base commands
+                tr_k_cmd = float(np.clip(tr_k_ds + 0.35 * push_out - 0.03 * float(data.qvel[tr_d[3]]), 0.25, 1.65))
+                out_k_dyn = float(np.clip(0.16 - 0.14 * push_out - 0.03 * float(data.qvel[out_d[3]]), 0.03, 0.70))
+                push_contact = push_y * float(np.clip(fz_out / 250.0, 0.0, 1.0))
+
+                if self._t_ph <= t_hold:
+                    out_k_cmd = self._out_k_land_ref
+                elif self._t_ph <= t_hold + t_ramp:
+                    ar = 0.5 * (1.0 - math.cos(math.pi * ((self._t_ph - t_hold) / t_ramp)))
+                    out_k_cmd = float((1.0 - ar) * self._out_k_land_ref + ar * out_k_dyn)
+                else:
+                    out_k_cmd = out_k_dyn
+
+                sag_ap = float(np.clip(-0.5 * out_k_cmd + 2.2 * (com_x - x_tgt) + 0.45 * com_vx + 0.6 * pitch_rad + 0.10 * pitch_vel, -0.75, 0.75))
+                sag_hp = float(np.clip(-0.5 * out_k_cmd + push_x, -1.30, 0.75))
+
+                u[out_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
+                u[out_hr] = float(np.clip(out_hr_ds + 0.28 * push_contact + 1.4 * roll_rad + 0.18 * roll_vel, out_hr_lo, out_hr_hi))
+                u[out_hp] = sag_hp
+                u[out_k] = out_k_cmd
+                u[out_ap] = sag_ap
+                u[out_ar] = float(np.clip(out_ar_b + 0.30 * roll_rad + 0.30 * push_y, -0.39, 0.39))
+
+                u[tr_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
+                u[tr_hr] = float(np.clip(-s * 0.05 + 0.18 * push_y + 0.8 * roll_rad + 0.12 * roll_vel, -0.55, 0.55))
+                u[tr_ar] = s * 0.38
+                u[tr_hp] = float(np.clip(-0.55 * tr_k_cmd + 0.5 * pitch_rad, -1.30, 0.75))
+                u[tr_k] = tr_k_cmd
+                u[tr_ap] = float(np.clip(-0.45 * tr_k_cmd, -0.75, 0.75))
+
+                trail_hr_place = -s * self.cfg.trail_hr_place_mag
+                trail_hr_sup = -s * self.cfg.trail_hr_sup_mag
+                out_hr_step2_sw = s * self.cfg.out_hr_step2_sw_mag
+
+                if self._seq == "TRAIL_PLACE":
+                    s_tr = min(1.0, (self._t_seq + dt) / self.cfg.T_trail_sw_s)
+                    a_tr = 0.5 * (1.0 - math.cos(math.pi * s_tr))
+                    tr_kc = float((1.0 - a_tr) * self._q_trail_t0[3] + a_tr * self.cfg.trail_k_td)
+                    u[tr_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
+                    u[tr_hr] = float(np.clip((1.0 - a_tr) * self._q_trail_t0[1] + a_tr * trail_hr_place, -0.55, 0.55))
+                    u[tr_k] = tr_kc
+                    u[tr_hp] = float(np.clip(-0.52 * tr_kc + 0.65 * pitch_rad + 0.08 * pitch_vel, -1.30, 0.75))
+                    u[tr_ap] = float(np.clip((1.0 - a_tr) * self._q_trail_t0[4] + a_tr * ap_flat_tr, -0.75, 0.75))
+                    u[tr_ar] = float(np.clip((1.0 - a_tr) * self._q_trail_t0[5] + a_tr * ar_flat_tr, -0.38, 0.38))
+
+                elif self._seq == "TRANSFER_2":
+                    s_xf = min(1.0, self._t_seq / max(self.cfg.t_xfer_min_s, dt))
+                    a_xf = 0.5 * (1.0 - math.cos(math.pi * s_xf))
+                    tr_kc = float((1.0 - a_xf) * self._trail_k_x0 + a_xf * self.cfg.trail_k_sup)
+                    u[tr_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
+                    u[tr_hr] = float(np.clip((1.0 - a_xf) * self._trail_hr_x0 + a_xf * (trail_hr_sup + 0.9 * roll_rad + 0.14 * roll_vel), tr_hr_lo, tr_hr_hi))
+                    u[tr_k] = tr_kc
+                    u[tr_hp] = float(np.clip(-0.52 * tr_kc + 1.4 * (com_x - tr_sx) + 0.35 * com_vx + 0.6 * pitch_rad, -1.30, 0.75))
+                    u[tr_ap] = float(np.clip(-0.50 * tr_kc + 1.8 * (com_x - tr_sx) + 0.40 * com_vx + 0.6 * pitch_rad, -0.75, 0.75))
+                    u[tr_ar] = float(np.clip(-s * 0.10 + 0.35 * roll_rad + 0.20 * push_y, -0.38, 0.38))
+                    # Smoothly unload outward leg
+                    u[out_k] = float(out_k_cmd + 0.40 * a_xf)
+                    u[out_hp] = float(-0.5 * u[out_k] + 0.5 * pitch_rad)
+                    u[out_ap] = float(-0.5 * u[out_k])
+                    u[out_ar] = float((1.0 - a_xf) * u[out_ar] + a_xf * ar_flat_out)
+
+                elif self._seq == "SWING_2":
+                    s2 = min(1.0, self._t_seq / self.cfg.T_step2_sw_s)
+                    # Trailing leg holds single support
+                    u[tr_hy] = float(np.clip(-0.35 * yaw_rad - 0.08 * yaw_vel, -0.55, 0.55))
+                    u[tr_hr] = float(np.clip(trail_hr_sup + 1.4 * roll_rad + 0.18 * roll_vel, tr_hr_lo, tr_hr_hi))
+                    u[tr_k] = float(self.cfg.trail_k_sup)
+                    u[tr_hp] = float(np.clip(-0.52 * self.cfg.trail_k_sup + 1.6 * (com_x - tr_sx) + 0.40 * com_vx + 0.8 * pitch_rad + 0.12 * pitch_vel, -1.30, 0.75))
+                    u[tr_ap] = float(np.clip(-0.50 * self.cfg.trail_k_sup + 2.0 * (com_x - tr_sx) + 0.45 * com_vx + 0.6 * pitch_rad, -0.75, 0.75))
+                    u[tr_ar] = float(np.clip(-s * 0.18 + 0.35 * roll_rad + 0.25 * push_y, -0.38, 0.38))
+
+                    # Outward leg swings via Approach 2 adaptive reach
+                    if s2 < 0.55:
+                        ak = 0.5 * (1.0 - math.cos(math.pi * (s2 / 0.35))) if s2 < 0.35 else 1.0
+                        ok2 = float(self._q_out_t0[3] + (self.cfg.out_k_step2_pk - self._q_out_t0[3]) * ak)
+                    else:
+                        adn = 0.5 * (1.0 - math.cos(math.pi * min(1.0, (s2 - 0.55) / 0.45)))
+                        ok2 = float(self.cfg.out_k_step2_pk * (1.0 - adn) + self.cfg.out_k_step2_td * adn)
+                    ahr2_base = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s2 / 0.32)))
+                    ohr2_base = float((1.0 - ahr2_base) * self._q_out_t0[1] + ahr2_base * out_hr_step2_sw)
+                    rf = self.cfg.adapt_ramp_frac
+                    ahr2_ad = 1.0 if rf <= 1e-6 else 0.5 * (1.0 - math.cos(math.pi * min(1.0, s2 / rf)))
+                    ohr2_ad = float((1.0 - ahr2_ad) * self._step2_q_hr0 + ahr2_ad * self._step2_u_tgt)
+                    u[out_hy] = 0.0
+                    u[out_hr] = float(
+                        np.clip(ohr2_ad, min(-0.59, self._step2_u_tgt), 0.20)
+                        if s < 0.0
+                        else np.clip(ohr2_ad, -0.20, max(+0.59, self._step2_u_tgt))
+                    )
+                    u[out_k] = float(np.clip(ok2, 0.03, 2.20))
+                    u[out_hp] = float(np.clip(-0.52 * ok2 + 0.55 * pitch_rad, -1.30, 0.75))
+                    ap_sw2 = -0.45 * ok2
+                    ar_sw2 = -0.25 * ohr2_base
+                    if s2 >= 0.52:
+                        bp2 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, (s2 - 0.52) / 0.38)))
+                        u[out_ap] = float(np.clip((1.0 - bp2) * ap_sw2 + bp2 * ap_flat_out, -0.75, 0.75))
+                        u[out_ar] = float(np.clip((1.0 - bp2) * ar_sw2 + bp2 * (ar_flat_out - s * 0.05), -0.38, 0.38))
+                    else:
+                        u[out_ap] = float(np.clip(ap_sw2, -0.75, 0.75))
+                        u[out_ar] = float(np.clip(ar_sw2, -0.38, 0.38))
+
+                elif self._seq == "LAND_2":
+                    q_out_hr = float(data.qpos[out_q[1]])
+                    out_contact_raw = fz_out >= self.cfg.fz_contact_N
+                    latch_elig = (
+                        self._t_step2_contact is not None
+                        and (sim_t + dt) >= self._t_step2_contact + self.cfg.latch_delay_s - 1e-9
+                    )
+                    if latch_elig:
+                        if out_contact_raw:
+                            self._out_low_fz_s = 0.0
+                            self._out_sustained_loss = False
+                        else:
+                            self._out_low_fz_s += dt
+                            if self._out_low_fz_s >= self.cfg.stance_latch_loss_timeout_s - 1e-9:
+                                self._out_sustained_loss = True
+                    out_latch_active = bool(latch_elig and not self._out_sustained_loss)
+                    out_in_contact = out_contact_raw or out_latch_active
+
+                    # Trailing leg
+                    u[tr_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
+                    u[tr_hr] = float(np.clip(trail_hr_sup + 0.15 * push_y + 1.0 * roll_rad + 0.14 * roll_vel, tr_hr_lo, tr_hr_hi))
+                    tr_k2 = float(np.clip(self.cfg.trail_k_sup + 0.25 * push_out, 0.20, 1.45))
+                    u[tr_k] = tr_k2
+                    u[tr_hp] = float(np.clip(-0.52 * tr_k2 + sag_hp * 0.5 + 0.5 * pitch_rad, -1.30, 0.75))
+                    u[tr_ap] = float(np.clip(-0.48 * tr_k2 + sag_ap * 0.4, -0.75, 0.75))
+                    u[tr_ar] = float(np.clip(-s * 0.10 + 0.25 * roll_rad + 0.20 * push_y, -0.38, 0.38))
+
+                    # Outward braking hip-roll (exact direction-agnostic form)
+                    u_brk_mag = max(s * q_out_hr + 0.20, self.cfg.out_hr_step2_sw_mag) + s * (0.45 * roll_rad + 0.10 * roll_vel)
+                    u_brk_out_hr = float(s * np.clip(u_brk_mag, 0.15, 0.59))
+
+                    def _compute_m37_out_hr():
+                        denom_v = max(self.cfg.vy_zero_mps + self.cfg.vy_full_mps, 1e-6)
+                        phase_v = float(np.clip((-s * com_vy + self.cfg.vy_full_mps) / denom_v, 0.0, 1.0))
+                        w_brk = 0.5 * (1.0 + math.cos(math.pi * phase_v))
+                        u_neut = (
+                            -s * self.cfg.u_neut_val
+                            + self.cfg.kr_neut * roll_rad
+                            + self.cfg.krd_neut * roll_vel
+                        )
+                        if self.cfg.kv_in_hr > 0.0 and (-s * com_vy) > 0.0:
+                            u_neut += self.cfg.kv_in_hr * com_vy
+                        u_neut = float(np.clip(u_neut, -0.59 if s < 0.0 else -0.35, +0.35 if s < 0.0 else +0.59))
+                        return float(np.clip(w_brk * u_brk_out_hr + (1.0 - w_brk) * u_neut, -0.59, +0.59))
+
+                    # Push-ended determination: pure-physics observer in production, explicit in parity harness
+                    if self._parity_active and self._parity_t_push_end is not None:
+                        push_ended = sim_t >= self._parity_t_push_end - 1e-9
+                        fy_for_cp = float(self._parity_fy_fn(sim_t)) if self._parity_fy_fn is not None else 0.0
+                    else:
+                        push_ended = self.observer.push_ended
+                        fy_for_cp = 0.0 if push_ended else float(self.observer.fy_lpf)
+
+                    if not out_in_contact:
+                        ok2_c = float(np.clip(self.cfg.out_k_step2_td - 0.10 * min(1.0, self._t_seq / 0.08), 0.05, 0.35))
+                        u[out_hy] = 0.0
+                        if (
+                            (not self._out_sustained_loss)
+                            and latch_elig
+                            and push_ended
+                            and self._t_ho is None
+                        ):
+                            u[out_hr] = _compute_m37_out_hr()
+                        else:
+                            u[out_hr] = float(
+                                np.clip(out_hr_step2_sw, -0.59, -0.10) if s < 0.0 else np.clip(out_hr_step2_sw, +0.10, +0.59)
+                            )
+                        u[out_k] = ok2_c
+                        u[out_hp] = float(np.clip(-0.52 * ok2_c + 0.55 * pitch_rad, -1.30, 0.75))
+                        u[out_ap] = float(np.clip(ap_flat_out, -0.75, 0.75))
+                        u[out_ar] = float(np.clip(ar_flat_out - s * 0.05, -0.38, 0.38))
+                    else:
+                        ok2_dyn = float(np.clip(0.24 - 0.12 * push_out - 0.04 * float(data.qvel[out_d[3]]), 0.03, 0.70))
+                        ao2 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, self._t_seq / 0.12)))
+                        ok2_c = float((1.0 - ao2) * self._out_k_land_ref + ao2 * ok2_dyn)
+                        u[out_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
+                        if self._t_ho is None:
+                            u[out_hr] = _compute_m37_out_hr()
+                        elif self._u_out_hr_ho is not None:
+                            u[out_hr] = float(self._u_out_hr_ho)
+                        else:
+                            u[out_hr] = u_brk_out_hr
+                        u[out_k] = ok2_c
+                        u[out_hp] = float(np.clip(-0.50 * ok2_c + push_x, -1.30, 0.75))
+                        u[out_ap] = float(np.clip(-0.50 * ok2_c + 2.2 * (com_x - x_tgt) + 0.45 * com_vx + 0.6 * pitch_rad + 0.10 * pitch_vel, -0.75, 0.75))
+                        u[out_ar] = float(np.clip(out_ar_b + 0.45 * roll_rad + 0.35 * push_y, -0.39, 0.39))
+
+                    # Handoff readiness gate (50 ms sustained)
+                    if self._t_ho is None and latch_elig:
+                        vy_ok = abs(com_vy) <= self.cfg.vy_abs_thresh_mps
+                        ds_ok = (st["fz_left"] > 20.0) and (st["fz_right"] > 20.0)
+                        cL_pre = ctrl._sole_corners_xy(data, self.lf_gid)
+                        cR_pre = ctrl._sole_corners_xy(data, self.rf_gid)
+                        pts_pre = [p for p, fz in ((cL_pre, st["fz_left"]), (cR_pre, st["fz_right"])) if fz > 10.0]
+                        if pts_pre:
+                            poly_pre = ctrl._convex_hull_2d(np.vstack(pts_pre))
+                            omega_pre = math.sqrt(self.gravity / max(float(st["com"][2]), 0.15))
+                            cp_y_ext = com_y + com_vy / omega_pre + (float(st["com"][2]) / (self.total_mass * self.gravity)) * fy_for_cp
+                            cp_pre = np.array([com_x + com_vx / omega_pre, cp_y_ext], dtype=np.float64)
+                            m_cp_pre = float(min(_edge_distances(poly_pre, cp_pre)))
+                        else:
+                            m_cp_pre = -1.0
+                        rvel_ok = abs(math.degrees(roll_vel)) <= self.cfg.roll_vel_abs_thresh_dps
+                        elig_now = bool(push_ended and vy_ok and ds_ok and (m_cp_pre > 0.0) and rvel_ok)
+                        if elig_now:
+                            if self._ready_streak_s <= 0.0:
+                                self._ready_qleg_win.clear()
+                            self._ready_streak_s += dt
+                            self._ready_qleg_win.append(np.array([float(data.qpos[qa]) for qa in self._leg_q_adrs], dtype=np.float64))
+                        else:
+                            self._ready_streak_s = 0.0
+                            self._ready_qleg_win.clear()
+
+                        if self._ready_streak_s >= self.cfg.ds_hold_s - 1e-9:
+                            self._t_ho = sim_t + dt
+                            self._u_out_hr_ho = float(u[out_hr])
+                            ctrl._com_err_int[1] = 0.0
+                            ctrl._cop_trim[1] = 0.0
+                            if self._ready_qleg_win:
+                                q_mean_win = np.mean(np.vstack(self._ready_qleg_win), axis=0)
+                                skip_act = f"{self.out_side}_hip_roll_act"
+                                for an, qv in zip(self._LEG_ACT_NAMES, q_mean_win):
+                                    if an != skip_act:
+                                        ctrl.nominal_pose[an] = float(qv)
+                            self.mode = "HANDOFF_BLEND"
+
+                    # Cosine blend u_rec -> u_bal over blend_T = 0.60 s
+                    if self._t_ho is not None:
+                        bT = self.cfg.blend_T_s
+                        ab = 1.0 if bT <= 1e-6 else 0.5 * (1.0 - math.cos(math.pi * min(1.0, max(0.0, ((sim_t + dt) - self._t_ho) / bT))))
+                        for ai in self._leg_act_ids:
+                            u[ai] = float((1.0 - ab) * u[ai] + ab * u_bal[ai])
+
+                    # Trailing-leg pkDrop = 0.05 protection during LAND_2 pre-HO
+                    if self._t_ho is None:
+                        if not self._pk_trail_air and self._t_seq >= self.cfg.pkdrop_air_delay_s - 1e-9:
+                            if fz_trail < self.cfg.pkdrop_air_fz_N:
+                                self._pk_air_s += dt
+                                if self._pk_air_s >= self.cfg.pkdrop_air_persist_s - 1e-9:
+                                    self._pk_trail_air = True
+                                    self._pk_t_air0 = sim_t
+                            else:
+                                self._pk_air_s = 0.0
+                        if self._pk_trail_air and (not self._pk_trail_landed) and fz_trail >= self.cfg.pkdrop_land_fz_N:
+                            self._pk_trail_landed = True
+                            self._pk_t_land = sim_t
+                        if self._pk_trail_air:
+                            u_base = float(u[tr_hr])
+                            if self._pk_trail_landed:
+                                a_rel = 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, (sim_t - self._pk_t_land) / self.cfg.pkdrop_rel_T_s))))
+                            else:
+                                a_rel = min(1.0, max(0.0, (sim_t - self._pk_t_air0) / self.cfg.pkdrop_ramp_in_s))
+                            if a_rel > 1e-6:
+                                if not self._pk_trail_landed:
+                                    self._pk_peak_mag = max(self._pk_peak_mag, -s * u_base)
+                                u_pres_mag = max(-s * u_base, self._pk_peak_mag - self.cfg.pkdrop_param)
+                                u_pres = float(np.clip(-s * u_pres_mag, tr_hr_lo, tr_hr_hi))
+                                u[tr_hr] = float((1.0 - a_rel) * u_base + a_rel * u_pres)
+
+        # Smooth command slew when preempting out of HANDOFF_BLEND (no blend restart, zero jump)
+        if self._preempt_slew_u0 is not None:
+            self._preempt_slew_elapsed += max(0.0, dt)
+            s_sl = min(1.0, self._preempt_slew_elapsed / max(self.cfg.preempt_slew_T_s, 1e-6))
+            a_sl = 0.5 * (1.0 - math.cos(math.pi * s_sl))
+            u = (1.0 - a_sl) * self._preempt_slew_u0 + a_sl * u
+            if s_sl >= 1.0 - 1e-9:
+                self._preempt_slew_u0 = None
+                self._preempt_slew_elapsed = 0.0
+
+        return u.astype(np.float32)
+
+    def get_diagnostic_snapshot(self) -> dict:
+        return {
+            "mode": self.mode,
+            "stance_state": self.stance_state,
+            "step_dir": self.step_dir,
+            "out_side": self.out_side,
+            "trail_side": self.trail_side,
+            "phase": self._phase,
+            "seq": self._seq,
+            "fy_ext_lpf": float(self.observer.fy_lpf),
+            "fx_ext_lpf": float(self.observer.fx_lpf),
+            "t_onset_est": float(self._t_onset),
+            "t_detect": float(self._t_detect),
+            "t_ho": self._t_ho,
+            "g2_u_deg": math.degrees(self._g2_u),
+            "g3l_engaged": self._g3l_engaged,
+            "g3l_done": self._g3l_done,
+            "g3l_pre_pauses": self._g3l_pre_pauses,
+            "g3l_emg_aborts": self._g3l_emg_aborts,
+            "lpf_state": self._lpf_state,
+            "lpf_init_jump_deg": self._lpf_init_jump_deg,
+            "lpf_max_blendout_du_deg": self._lpf_max_blendout_du_deg,
+            "retire_count": self._retire_count,
+            "yield_count": self._yield_count,
+            "preempt_count": self._preempt_count,
+            "yield_relax_active": self._yield_relax_active,
+        }
