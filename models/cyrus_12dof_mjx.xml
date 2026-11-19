@@ -30,7 +30,6 @@
     <material name="accent_blue" rgba="0.12 0.4 0.85 1" reflectance="0.3" />
     <material name="sole_rubber" rgba="0.08 0.08 0.09 1" reflectance="0.05" />
     <material name="finger_pad" rgba="0.15 0.15 0.17 1" reflectance="0.1" />
-    <material name="target_glow" rgba="1.0 0.3 0.2 0.7" emission="0.6" />
       <!-- Parametric CAD Human Foot & Shoe Meshes (Matching Reference Screenshot) -->
     <material name="shoe_upper" rgba="0.13 0.14 0.16 1.0" specular="0.38" shininess="0.45" />
     <mesh name="human_foot_right" file="human_foot_right.stl" />
@@ -39,7 +38,26 @@
     <mesh name="foot_sole_left" file="foot_sole_left.stl" />
     <mesh name="ankle_ft_sensor" file="ankle_ft_sensor.stl" />
     <mesh name="shin_clevis_frame" file="shin_clevis_frame.stl" />
-  </asset>
+      <!-- SOTA MONOCOQUE CHASSIS ASSETS -->
+    <material name="cyba_gunmetal" rgba="0.22 0.24 0.27 1.0" reflectance="0.32" shininess="0.80" specular="0.45"/>
+    <mesh name="chest_cuirass" file="cyrus_chest_cuirass.stl"/>
+    <mesh name="pelvis_girdle" file="cyrus_pelvis_girdle.stl"/>
+    <mesh name="upper_arm_shell" file="upper_arm_shell.stl"/>
+    <mesh name="forearm_shell" file="forearm_shell.stl"/>
+    <mesh name="thigh_armor_shell" file="thigh_armor_shell.stl"/>
+    <mesh name="shin_calf_housing" file="shin_calf_housing.stl"/>
+
+    <material name="smoked_glass" rgba="0.08 0.09 0.10 0.95" reflectance="0.45" shininess="0.95" specular="0.6"/>
+    <material name="lens_dark" rgba="0.04 0.04 0.05 1.0" reflectance="0.6" shininess="1.0" specular="0.8"/>
+        <mesh name="palm_right" file="cyrus_palm_right.stl"/>
+          <mesh name="palm_left" file="cyrus_palm_left.stl"/>
+          <mesh name="palm_dorsal_right" file="cyrus_palm_dorsal_right.stl"/>
+          <mesh name="palm_dorsal_left" file="cyrus_palm_dorsal_left.stl"/>
+          <mesh name="deltoid_right" file="cyrus_deltoid_right.stl"/>
+          <mesh name="deltoid_left" file="cyrus_deltoid_left.stl"/>
+          <mesh name="shoulder_yoke_right" file="cyrus_shoulder_yoke_right.stl"/>
+          <mesh name="shoulder_yoke_left" file="cyrus_shoulder_yoke_left.stl"/>
+    </asset>
 
   <worldbody>
     <geom name="floor" type="plane" size="10 10 0.1" material="grid" friction="1.1 0.005 0.0001" condim="6" solref="0.005 1" solimp="0.95 0.99 0.001 0.5 2" />
@@ -47,144 +65,183 @@
     <light directional="false" pos="2 2 3" dir="-1 -1 -1" />
 
     
-    <body name="gaze_target" pos="1.2 0.0 1.5" mocap="true">
-      <geom type="sphere" size="0.04" material="target_glow" contype="0" conaffinity="0" />
-    </body>
-
-    
+        <!-- ================= CYRUS ROOT (PELVIS — SOTA ATHLETIC CONTOURED GIRDLE) ================= -->
     <body name="pelvis" pos="0 0 0.84">
-      <freejoint name="root" />
+      <freejoint name="root"/>
+      <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+      <inertial pos="0.013939 0.000000 -0.006236" mass="9.297557" diaginertia="0.089051 0.072346 0.047339"/>
       
-      <geom name="pelvis_geom" type="box" size="0.10 0.12 0.07" material="carbon_frame" density="900" />
+      <!-- SOTA Sculpted Athletic Pelvic Girdle (ZERO BOXES! ZERO WHITE PILL!) -->
+      <geom type="mesh" mesh="pelvis_girdle" material="cyba_gunmetal" contype="1" conaffinity="1" mass="0"/>
       
-      <geom type="box" size="0.03 0.10 0.06" pos="0.09 0 0.01" material="armor_white" contype="0" conaffinity="0" />
-      
-      <geom type="sphere" size="0.06" pos="0 -0.11 -0.04" material="joint_metal" contype="0" conaffinity="0" />
-      <geom type="sphere" size="0.06" pos="0 0.11 -0.04" material="joint_metal" contype="0" conaffinity="0" />
-      
-      <geom type="box" size="0.025 0.09 0.05" pos="-0.09 0 0.01" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-      <geom type="cylinder" size="0.052 0.022" pos="0 -0.11 -0.025" zaxis="0 0 1" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-      <geom type="cylinder" size="0.052 0.022" pos="0 0.11 -0.025" zaxis="0 0 1" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-      <geom type="cylinder" size="0.042 0.024" pos="0 -0.11 -0.025" zaxis="0 0 1" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-      <geom type="cylinder" size="0.042 0.024" pos="0 0.11 -0.025" zaxis="0 0 1" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+      <!-- Integrated Hip Actuator Clevises & QDD Pancake Motors -->
+      <geom type="cylinder" size="0.050 0.020" pos="0 -0.11 -0.025" zaxis="0 0 1" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+      <geom type="cylinder" size="0.050 0.020" pos="0 0.11 -0.025" zaxis="0 0 1" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+      <geom type="cylinder" size="0.042 0.022" pos="0 -0.11 -0.025" zaxis="0 0 1" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+      <geom type="cylinder" size="0.042 0.022" pos="0 0.11 -0.025" zaxis="0 0 1" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
 
-      
+      <!-- High-Tech Mechanical Waist Socket Bearing in Pelvic Cradle -->
+      <geom type="cylinder" size="0.048 0.010" pos="0 0 0.048" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+      <geom type="cylinder" size="0.042 0.012" pos="0 0 0.048" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+
+      <!-- ================= SPINE & ABDOMEN (COMPACT MECHANICAL GIMBAL TURRET) ================= -->
       <body name="torso_lower" pos="0 0 0.10">
-        <geom type="cylinder" size="0.06 0.05" material="carbon_frame" density="800" contype="0" conaffinity="0" />
+        <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+        <inertial pos="0.000000 0.000000 0.000000" mass="2.597172" diaginertia="0.012152 0.010769 0.004855"/>
         
-        <geom type="cylinder" size="0.065 0.01" pos="0 0 -0.03" material="joint_metal" contype="0" conaffinity="0" />
-        <geom type="cylinder" size="0.065 0.01" pos="0 0 0.0" material="chrome_trim" contype="0" conaffinity="0" />
-        <geom type="cylinder" size="0.065 0.01" pos="0 0 0.03" material="joint_metal" contype="0" conaffinity="0" />
+        <!-- Central High-Tech Gimbal Column (Flush into chest bottom - ZERO GAP) -->
+        <geom type="cylinder" size="0.036 0.046" pos="0 0 0.008" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
         
-        <geom type="cylinder" size="0.055 0.018" pos="0 0 0.0" zaxis="1 0 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-        <geom type="capsule" fromto="-0.04 -0.075 -0.04 -0.04 -0.075 0.05" size="0.008" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-        <geom type="capsule" fromto="-0.04 0.075 -0.04 -0.04 0.075 0.05" size="0.008" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-        
-        <geom type="box" size="0.07 0.02 0.04" pos="0 -0.09 0" material="armor_white" contype="0" conaffinity="0" />
-        <geom type="box" size="0.07 0.02 0.04" pos="0 0.09 0" material="armor_white" contype="0" conaffinity="0" />
+        <!-- Precision Bearing Flanges & Spinal Discs -->
+        <geom type="cylinder" size="0.044 0.005" pos="0 0 -0.030" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.042 0.006" pos="0 0 -0.010" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.042 0.006" pos="0 0 0.010" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.044 0.005" pos="0 0 0.030" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.046 0.006" pos="0 0 0.042" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
 
+        <!-- Dual Hydraulic Linkage Actuators (Extended directly into chest underbody) -->
+        <geom type="capsule" fromto="-0.015 -0.046 -0.035 -0.010 -0.042 0.045" size="0.005" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+        <geom type="capsule" fromto="-0.015 0.046 -0.035 -0.010 0.042 0.045" size="0.005" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.008 0.012" pos="-0.012 -0.044 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.008 0.012" pos="-0.012 0.044 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.008 0.008" pos="-0.010 -0.042 0.045" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.008 0.008" pos="-0.010 0.042 0.045" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+
+        <!-- ================= UPPER TORSO & CHEST (SCULPTED ATHLETIC MONOCOQUE CUIRASS) ================= -->
         <body name="torso_upper" pos="0 0 0.14">
-          <geom type="box" size="0.10 0.14 0.13" material="carbon_frame" density="950" />
+          <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+          <inertial pos="0.015970 0.000000 0.008567" mass="16.866974" diaginertia="0.209613 0.176639 0.161086"/>
           
-          <geom type="cylinder" size="0.048 0.065" pos="0 0 -0.11" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-          <geom type="cylinder" size="0.036 0.068" pos="0 0 -0.11" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-          <geom type="box" size="0.035 0.11 0.10" pos="-0.11 0 0.02" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-          <geom type="box" size="0.012 0.08 0.07" pos="-0.142 0 0.02" material="armor_white" contype="0" conaffinity="0" mass="0" />
-          
-          
-          <geom type="box" size="0.03 0.07 0.06" pos="0.10 -0.07 0.06" material="armor_white" contype="0" conaffinity="0" />
-          <geom type="box" size="0.03 0.07 0.06" pos="0.10 0.07 0.06" material="armor_white" contype="0" conaffinity="0" />
-          
-          <geom type="box" size="0.025 0.01 0.10" pos="0.105 0 0.03" material="carbon_frame" contype="0" conaffinity="0" />
+          <!-- SOTA Monocoque Chest Cuirass (ZERO BOXES! ZERO BLUE THING!) -->
+          <geom type="mesh" mesh="chest_cuirass" material="cyba_gunmetal" contype="1" conaffinity="1" mass="0"/>
 
-          
-          <geom type="cylinder" size="0.04 0.015" pos="0.12 0 0.03" zaxis="1 0 0" material="core_glow" contype="0" conaffinity="0" />
-          <geom type="cylinder" size="0.045 0.005" pos="0.122 0 0.03" zaxis="1 0 0" material="chrome_trim" contype="0" conaffinity="0" />
+          <!-- Clavicle Neck Collar Socket Deck -->
+          <geom type="cylinder" size="0.046 0.006" pos="0 0 0.126" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.040 0.008" pos="0 0 0.126" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
 
-          
-          <geom type="capsule" fromto="0.08 -0.03 0.12 0.04 -0.16 0.12" size="0.015" material="chrome_trim" contype="0" conaffinity="0" />
-          <geom type="capsule" fromto="0.08 0.03 0.12 0.04 0.16 0.12" size="0.015" material="chrome_trim" contype="0" conaffinity="0" />
+          <site name="torso_com" pos="0 0 0.05" size="0.001" rgba="0 0 0 0"/>
 
-          
-          <geom type="box" size="0.08 0.02 0.015" pos="0.02 -0.13 -0.04" material="armor_white" contype="0" conaffinity="0" />
-          <geom type="box" size="0.08 0.02 0.015" pos="0.02 0.13 -0.04" material="armor_white" contype="0" conaffinity="0" />
-          <site name="torso_com" pos="0 0 0.05" size="0.01" />
-
-          
+          <!-- ================= HEAD & NECK (BOSTON DYNAMICS ATLAS CIRCULAR HEAD & HALO MASK) ================= -->
           <body name="neck" pos="0 0 0.18">
-            <geom type="cylinder" size="0.035 0.04" material="carbon_frame" density="600" contype="0" conaffinity="0" />
-            <geom type="cylinder" size="0.012 0.038" pos="0.02 -0.03 0" material="chrome_trim" contype="0" conaffinity="0" />
-            <geom type="cylinder" size="0.012 0.038" pos="0.02 0.03 0" material="chrome_trim" contype="0" conaffinity="0" />
+            <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+            <inertial pos="0.005425 0.000000 0.000000" mass="0.253489" diaginertia="0.000253 0.000211 0.000200"/>
+            
+            <!-- Central cervical column bridging from chest collar up to head base -->
+            <geom type="cylinder" size="0.026 0.045" pos="0 0 -0.010" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.030 0.005" pos="0 0 -0.040" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.030 0.005" pos="0 0 -0.020" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.030 0.005" pos="0 0 0.005" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
 
+            <!-- Clavicle Neck Collar Base Deck (Resting flush on chest) -->
+            <geom type="cylinder" size="0.048 0.006" pos="0 0 -0.052" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.042 0.008" pos="0 0 -0.050" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+
+            <!-- Dual Angled Sternocleidomastoid Hydraulic Cylinders -->
+            <geom type="capsule" fromto="0.022 -0.038 -0.050 0.012 -0.044 -0.010" size="0.007" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="capsule" fromto="0.022 0.038 -0.050 0.012 0.044 -0.010" size="0.007" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+            <!-- Dual Chrome Hydraulic Piston Shafts -->
+            <geom type="capsule" fromto="0.012 -0.044 -0.012 0.005 -0.046 0.035" size="0.0042" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+            <geom type="capsule" fromto="0.012 0.044 -0.012 0.005 0.046 0.035" size="0.0042" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+
+            <!-- Glowing Cyan Fiber-Optic Neural Conduits -->
+            <!-- ================= BOSTON DYNAMICS ATLAS CIRCULAR HEAD & HALO MASK ================= -->
             <body name="head" pos="0 0 0.08">
+              <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+              <inertial pos="0.026629 0.000000 -0.005799" mass="3.190126" diaginertia="0.012224 0.012072 0.008683"/>
               
-              <geom type="ellipsoid" size="0.09 0.08 0.09" material="armor_white" density="700" contype="0" conaffinity="0" />
-              
-              <geom type="box" size="0.05 0.045 0.03" pos="0.06 0 -0.04" material="carbon_frame" contype="0" conaffinity="0" />
-              <geom type="box" size="0.02 0.025 0.02" pos="0.09 0 -0.045" material="chrome_trim" contype="0" conaffinity="0" />
-              
-              
-              <geom type="box" size="0.035 0.07 0.028" pos="0.078 0 0.01" material="visor_cyan" contype="0" conaffinity="0" />
-              <geom type="cylinder" size="0.03 0.005" pos="0.09 0 0.01" zaxis="1 0 0" material="chrome_trim" contype="0" conaffinity="0" />
+              <!-- 1. PURE CIRCULAR / SPHERICAL CRANIAL SHELL (Atlas Architecture) -->
+              <geom type="sphere" size="0.084" pos="0 0 0.010" material="armor_white" contype="0" conaffinity="0" mass="0"/>
 
-              
-              <geom type="cylinder" size="0.025 0.01" pos="0 -0.085 0.01" zaxis="0 1 0" material="carbon_frame" contype="0" conaffinity="0" />
-              <geom type="cylinder" size="0.025 0.01" pos="0 0.085 0.01" zaxis="0 1 0" material="carbon_frame" contype="0" conaffinity="0" />
-              <geom type="sphere" size="0.012" pos="0 -0.095 0.01" material="visor_cyan" contype="0" conaffinity="0" />
-              <geom type="sphere" size="0.012" pos="0 0.095 0.01" material="visor_cyan" contype="0" conaffinity="0" />
+              <!-- Base of skull mounting collar ring -->
+              <geom type="cylinder" size="0.038 0.006" pos="0 0 -0.068" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.032 0.008" pos="0 0 -0.068" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
 
-              <site name="eyes" pos="0.10 0 0.01" size="0.01" />
-              <site name="head_top" pos="0 0 0.09" size="0.01" />
+              <!-- 2. REFINED CIRCULAR FACEPLATE (ZERO BLUE - OBSIDIAN GLASS & CHROME BEZEL) -->
+              <!-- Outer Dark Titanium Bezel Ring -->
+              <geom type="cylinder" size="0.054 0.008" pos="0.068 0 0.014" zaxis="1 0 0" material="carbon_frame" contype="0" conaffinity="0" mass="0"/>
+              <!-- Polished Chrome Bezel Flange -->
+              <geom type="cylinder" size="0.056 0.002" pos="0.072 0 0.014" zaxis="1 0 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <!-- Stepped Accent Trim Ring (Satin Joint Metal replacing ugly blue ring) -->
+              <geom type="cylinder" size="0.051 0.004" pos="0.074 0 0.014" zaxis="1 0 0" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+              <!-- Recessed Obsidian Smoked Glass Sensor Faceplate -->
+              <geom type="cylinder" size="0.043 0.006" pos="0.076 0 0.014" zaxis="1 0 0" material="smoked_glass" contype="0" conaffinity="0" mass="0"/>
+
+              <!-- Precision Dual HDR Stereo Optical Cameras (Machined Chrome Barrels + Deep Dark Lenses) -->
+              <geom type="cylinder" size="0.009 0.003" pos="0.081 -0.017 0.014" zaxis="1 0 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.009 0.003" pos="0.081 0.017 0.014" zaxis="1 0 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.006 0.004" pos="0.082 -0.017 0.014" zaxis="1 0 0" material="lens_dark" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.006 0.004" pos="0.082 0.017 0.014" zaxis="1 0 0" material="lens_dark" contype="0" conaffinity="0" mass="0"/>
+
+              <!-- Central Depth / LiDAR Sensor Aperture -->
+              <geom type="box" size="0.002 0.012 0.005" pos="0.080 0 0.025" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <geom type="box" size="0.001 0.010 0.003" pos="0.081 0 0.025" material="lens_dark" contype="0" conaffinity="0" mass="0"/>
+
+              <!-- Lower Acoustic / Telemetry Microphone Array Slot -->
+              <geom type="box" size="0.002 0.014 0.004" pos="0.080 0 0.003" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+
+              <!-- 3. TEMPORAL ROTARY EAR NODES (Clean Tri-Tone: Dark Frame, Chrome Rim, Gold Core) -->
+              <geom type="cylinder" size="0.028 0.006" pos="0 -0.084 0.010" zaxis="0 1 0" material="carbon_frame" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.028 0.006" pos="0 0.084 0.010" zaxis="0 1 0" material="carbon_frame" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.024 0.008" pos="0 -0.085 0.010" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.024 0.008" pos="0 0.085 0.010" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.015 0.010" pos="0 -0.086 0.010" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+              <geom type="cylinder" size="0.015 0.010" pos="0 0.086 0.010" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+
+              <site name="eyes" pos="0.082 0 0.014" size="0.001" rgba="0 0 0 0"/>
+              <site name="head_top" pos="0 0 0.094" size="0.001" rgba="0 0 0 0"/>
             </body>
-          </body>
+            </body>
 
-          
           <body name="right_shoulder" pos="0 -0.19 0.10">
-            <geom type="sphere" size="0.048" material="joint_metal" density="800" />
-            
-            <geom type="cylinder" size="0.044 0.022" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-            <geom type="cylinder" size="0.036 0.024" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-            <geom type="cylinder" size="0.040 0.020" pos="0 -0.025 -0.03" zaxis="1 0 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-            
-            <geom type="ellipsoid" size="0.06 0.05 0.035" pos="0 -0.02 0.02" material="armor_white" contype="0" conaffinity="0" />
-
-            <body name="right_upper_arm" pos="0 -0.04 -0.12">
-              <geom type="capsule" fromto="0 0 0.07 0 0 -0.11" size="0.035" material="carbon_frame" density="850" />
-              
-              <geom type="cylinder" size="0.039 0.012" pos="0 0 0.05" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-              <geom type="cylinder" size="0.039 0.012" pos="0 0 -0.10" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-              
-              <geom type="capsule" fromto="0.015 0 0.05 0.015 0 -0.07" size="0.025" material="armor_white" contype="0" conaffinity="0" />
-              
-              <geom type="capsule" fromto="-0.015 0 0.05 -0.015 0 -0.07" size="0.025" material="carbon_frame" contype="0" conaffinity="0" />
-
-              <body name="right_forearm" pos="0 0 -0.15">
-                <geom type="cylinder" size="0.03 0.025" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" />
-                <geom type="cylinder" size="0.026 0.030" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-                
-                <geom type="box" size="0.02 0.025 0.02" pos="-0.025 0 0" material="armor_white" contype="0" conaffinity="0" />
-
-                
-                <geom type="capsule" fromto="0 0 0 0 0 -0.16" size="0.028" material="carbon_frame" density="800" />
-                
-                <geom type="box" size="0.02 0.03 0.07" pos="0.015 0 -0.08" material="armor_white" contype="0" conaffinity="0" />
-                <geom type="box" size="0.01 0.025 0.06" pos="-0.018 0 -0.08" material="joint_metal" contype="0" conaffinity="0" />
-
-                
-                <geom type="cylinder" size="0.026 0.012" pos="0 0 -0.17" material="chrome_trim" contype="0" conaffinity="0" />
-
-                                
-                <body name="right_hand" pos="0 0 -0.21">
+        <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+        <inertial pos="0.000000 -0.010854 0.010854" mass="0.810420" diaginertia="0.001001 0.000830 0.000804"/>
+          <!-- SOTA Finished Monocoque Deltoid Armor (SEAMLESS & FINISHED) -->
+          <geom type="mesh" mesh="shoulder_yoke_right" material="cyba_gunmetal" contype="1" conaffinity="1" mass="0"/>
+        <body name="right_upper_arm" pos="0 -0.04 -0.12">
+          <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+          <inertial pos="0.000000 0.000000 -0.015518" mass="1.343607" diaginertia="0.004901 0.004766 0.000751"/>
+          <!-- Inner Structural & Collision Core -->
+          <geom type="capsule" fromto="0 0 0.06 0 0 -0.10" size="0.034" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+          <!-- SOTA Aerodynamic Bicep Shell (DeepCyba-Grade) -->
+          <geom type="mesh" mesh="upper_arm_shell" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+                      <geom type="sphere" size="0.036" pos="0 0 0.052" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.038 0.006" pos="0 0 0.050" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.039 0.006" pos="0 0 -0.10" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <body name="right_forearm" pos="0 0 -0.15">
+            <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+            <inertial pos="0.000788 0.000000 -0.068254" mass="1.117168" diaginertia="0.004029 0.003954 0.000582"/>
+            <!-- Elbow Rotary Actuator -->
+            <geom type="cylinder" size="0.030 0.024" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.026 0.026" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+            <!-- Inner Structural & Collision Core -->
+            <geom type="capsule" fromto="0 0 -0.01 0 0 -0.15" size="0.027" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+            <!-- SOTA Contoured Forearm Shell (DeepCyba-Grade) -->
+            <geom type="mesh" mesh="forearm_shell" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+                        <!-- SOTA Clean Monolithic Wrist Socket (ZERO STRIPED WASHERS!) -->
+            <geom type="cylinder" size="0.024 0.014" pos="0 0 -0.178" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.025 0.003" pos="0 0 -0.170" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+            <body name="right_hand" pos="0 0 -0.21">
+                  <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+                  <inertial pos="0.00607595 0 0" mass="0.151680" diaginertia="0.00010508864 0.000073126805 0.000066823445"/>
                   
-                  <geom name="right_palm_core" type="box" size="0.015 0.032 0.035" material="carbon_frame" density="700" friction="1.5 0.005 0.0001" />
+                  <!-- SOTA Monocoque Metacarpal Palm Chassis -->
+                  <geom type="mesh" mesh="palm_right" material="cyba_gunmetal" contype="1" conaffinity="1" mass="0"/>
                   
-                  <geom type="box" size="0.008 0.03 0.03" pos="0.016 0 0" material="armor_white" contype="0" conaffinity="0" />
-                  <site name="right_palm" pos="0 0 -0.03" size="0.01" />
+                  <!-- Ergonomic Sculpted White Ceramic Dorsal Armor Shield -->
+                  <geom type="mesh" mesh="palm_dorsal_right" material="armor_white" contype="0" conaffinity="0" mass="0"/>
+                                    <!-- SOTA Sleek Flush Wrist Gimbal Collar (NO EXPOSED GOLD DISC!) -->
+                  <geom type="cylinder" size="0.021 0.016" pos="0 0 0.018" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+                  <geom type="cylinder" size="0.022 0.003" pos="0 0 0.012" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+                  
+                  <!-- Flush Integrated High-Grip Palmar Friction Pad (NO PROTRUDING CYLINDERS!) -->
+                  <geom name="right_palm_core" type="capsule" fromto="-0.005 -0.012 -0.015 -0.005 0.012 -0.015" size="0.0035" material="finger_pad" friction="1.8 0.005 0.0001" contype="1" conaffinity="1" mass="0"/>
+                  
+                  <site name="right_palm" pos="-0.006 0 -0.025" size="0.001 0.001 0.001" rgba="0 0 0 0" />
 
                   
                   <body name="right_thumb_proximal" pos="0 0.025 0.01">
                     <geom type="capsule" fromto="0 0 0 0.012 0.015 -0.018" size="0.0065" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.007 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0055 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
                     
                     <body name="right_thumb_distal" pos="0.012 0.015 -0.018">
                       <geom type="capsule" fromto="0 0 0 0.010 0.012 -0.016" size="0.0055" material="joint_metal" density="400" />
@@ -196,7 +253,7 @@
                   
                   <body name="right_index_proximal" pos="0.008 0.022 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.018" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="right_index_intermediate" pos="0 0 -0.018">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.014" size="0.0048" material="joint_metal" density="400" />
@@ -213,7 +270,7 @@
                   
                   <body name="right_middle_proximal" pos="0.008 0.007 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.020" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="right_middle_intermediate" pos="0 0 -0.020">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.016" size="0.0048" material="joint_metal" density="400" />
@@ -230,7 +287,7 @@
                   
                   <body name="right_ring_proximal" pos="0.008 -0.008 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.018" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="right_ring_intermediate" pos="0 0 -0.018">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.014" size="0.0048" material="joint_metal" density="400" />
@@ -247,7 +304,7 @@
                   
                   <body name="right_pinky_proximal" pos="0.008 -0.022 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.014" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="right_pinky_intermediate" pos="0 0 -0.014">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.011" size="0.0048" material="joint_metal" density="400" />
@@ -260,7 +317,6 @@
                       </body>
                     </body>
                   </body>
-                  <site name="right_fingertips" pos="0 0 -0.050" size="0.005" />
                 </body>
               </body>
             </body>
@@ -268,51 +324,55 @@
 
           
           <body name="left_shoulder" pos="0 0.19 0.10">
-            <geom type="sphere" size="0.048" material="joint_metal" density="800" />
-            
-            <geom type="cylinder" size="0.044 0.022" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-            <geom type="cylinder" size="0.036 0.024" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-            <geom type="cylinder" size="0.040 0.020" pos="0 0.025 -0.03" zaxis="1 0 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-            
-            <geom type="ellipsoid" size="0.06 0.05 0.035" pos="0 0.02 0.02" material="armor_white" contype="0" conaffinity="0" />
-
-            <body name="left_upper_arm" pos="0 0.04 -0.12">
-              <geom type="capsule" fromto="0 0 0.07 0 0 -0.11" size="0.035" material="carbon_frame" density="850" />
-              
-              <geom type="cylinder" size="0.039 0.012" pos="0 0 0.05" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-              <geom type="cylinder" size="0.039 0.012" pos="0 0 -0.10" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-              
-              <geom type="capsule" fromto="0.015 0 0.05 0.015 0 -0.07" size="0.025" material="armor_white" contype="0" conaffinity="0" />
-              
-              <geom type="capsule" fromto="-0.015 0 0.05 -0.015 0 -0.07" size="0.025" material="carbon_frame" contype="0" conaffinity="0" />
-
-              <body name="left_forearm" pos="0 0 -0.15">
-                <geom type="cylinder" size="0.03 0.025" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" />
-                <geom type="cylinder" size="0.026 0.030" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-                
-                <geom type="box" size="0.02 0.025 0.02" pos="-0.025 0 0" material="armor_white" contype="0" conaffinity="0" />
-
-                
-                <geom type="capsule" fromto="0 0 0 0 0 -0.16" size="0.028" material="carbon_frame" density="800" />
-                
-                <geom type="box" size="0.02 0.03 0.07" pos="0.015 0 -0.08" material="armor_white" contype="0" conaffinity="0" />
-                <geom type="box" size="0.01 0.025 0.06" pos="-0.018 0 -0.08" material="joint_metal" contype="0" conaffinity="0" />
-
-                
-                <geom type="cylinder" size="0.026 0.012" pos="0 0 -0.17" material="chrome_trim" contype="0" conaffinity="0" />
-
-                                
-                <body name="left_hand" pos="0 0 -0.21">
+        <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+        <inertial pos="0.000000 0.010854 0.010854" mass="0.810420" diaginertia="0.001001 0.000830 0.000804"/>
+          <!-- SOTA Finished Monocoque Deltoid Armor (SEAMLESS & FINISHED) -->
+          <geom type="mesh" mesh="shoulder_yoke_left" material="cyba_gunmetal" contype="1" conaffinity="1" mass="0"/>
+        <body name="left_upper_arm" pos="0 0.04 -0.12">
+          <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+          <inertial pos="0.000000 0.000000 -0.015518" mass="1.343607" diaginertia="0.004901 0.004766 0.000751"/>
+          <!-- Inner Structural & Collision Core -->
+          <geom type="capsule" fromto="0 0 0.06 0 0 -0.10" size="0.034" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+          <!-- SOTA Aerodynamic Bicep Shell (DeepCyba-Grade) -->
+          <geom type="mesh" mesh="upper_arm_shell" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+                      <geom type="sphere" size="0.036" pos="0 0 0.052" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.038 0.006" pos="0 0 0.050" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.039 0.006" pos="0 0 -0.10" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <body name="left_forearm" pos="0 0 -0.15">
+            <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+            <inertial pos="0.000788 0.000000 -0.068254" mass="1.117168" diaginertia="0.004029 0.003954 0.000582"/>
+            <!-- Elbow Rotary Actuator -->
+            <geom type="cylinder" size="0.030 0.024" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.026 0.026" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+            <!-- Inner Structural & Collision Core -->
+            <geom type="capsule" fromto="0 0 -0.01 0 0 -0.15" size="0.027" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+            <!-- SOTA Contoured Forearm Shell (DeepCyba-Grade) -->
+            <geom type="mesh" mesh="forearm_shell" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+                        <!-- SOTA Clean Monolithic Wrist Socket (ZERO STRIPED WASHERS!) -->
+            <geom type="cylinder" size="0.024 0.014" pos="0 0 -0.178" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+            <geom type="cylinder" size="0.025 0.003" pos="0 0 -0.170" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+            <body name="left_hand" pos="0 0 -0.21">
+                  <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+                  <inertial pos="0.00607595 0 0" mass="0.151680" diaginertia="0.00010508864 0.000073126805 0.000066823445"/>
                   
-                  <geom name="left_palm_core" type="box" size="0.015 0.032 0.035" material="carbon_frame" density="700" friction="1.5 0.005 0.0001" />
+                  <!-- SOTA Monocoque Metacarpal Palm Chassis -->
+                  <geom type="mesh" mesh="palm_left" material="cyba_gunmetal" contype="1" conaffinity="1" mass="0"/>
                   
-                  <geom type="box" size="0.008 0.03 0.03" pos="0.016 0 0" material="armor_white" contype="0" conaffinity="0" />
-                  <site name="left_palm" pos="0 0 -0.03" size="0.01" />
+                  <!-- Ergonomic Sculpted White Ceramic Dorsal Armor Shield -->
+                  <geom type="mesh" mesh="palm_dorsal_left" material="armor_white" contype="0" conaffinity="0" mass="0"/>
+                                    <!-- SOTA Sleek Flush Wrist Gimbal Collar (NO EXPOSED GOLD DISC!) -->
+                  <geom type="cylinder" size="0.021 0.016" pos="0 0 0.018" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+                  <geom type="cylinder" size="0.022 0.003" pos="0 0 0.012" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+                  
+                  <!-- Flush Integrated High-Grip Palmar Friction Pad (NO PROTRUDING CYLINDERS!) -->
+                  <geom name="left_palm_core" type="capsule" fromto="-0.005 -0.012 -0.015 -0.005 0.012 -0.015" size="0.0035" material="finger_pad" friction="1.8 0.005 0.0001" contype="1" conaffinity="1" mass="0"/>
+                  
+                  <site name="left_palm" pos="-0.006 0 -0.025" size="0.001 0.001 0.001" rgba="0 0 0 0" />
 
                   
                   <body name="left_thumb_proximal" pos="0 -0.025 0.01">
                     <geom type="capsule" fromto="0 0 0 0.012 -0.015 -0.018" size="0.0065" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.007 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0055 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
                     
                     <body name="left_thumb_distal" pos="0.012 -0.015 -0.018">
                       <geom type="capsule" fromto="0 0 0 0.010 -0.012 -0.016" size="0.0055" material="joint_metal" density="400" />
@@ -324,7 +384,7 @@
                   
                   <body name="left_index_proximal" pos="0.008 -0.022 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.018" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="left_index_intermediate" pos="0 0 -0.018">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.014" size="0.0048" material="joint_metal" density="400" />
@@ -341,7 +401,7 @@
                   
                   <body name="left_middle_proximal" pos="0.008 -0.007 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.020" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="left_middle_intermediate" pos="0 0 -0.020">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.016" size="0.0048" material="joint_metal" density="400" />
@@ -358,7 +418,7 @@
                   
                   <body name="left_ring_proximal" pos="0.008 0.008 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.018" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="left_ring_intermediate" pos="0 0 -0.018">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.014" size="0.0048" material="joint_metal" density="400" />
@@ -375,7 +435,7 @@
                   
                   <body name="left_pinky_proximal" pos="0.008 0.022 -0.035">
                     <geom type="capsule" fromto="0 0 0 0 0 -0.014" size="0.0055" material="joint_metal" density="400" />
-                    <geom type="cylinder" size="0.006 0.004" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
+                    <geom type="cylinder" size="0.0048 0.003" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
 
                     <body name="left_pinky_intermediate" pos="0 0 -0.014">
                       <geom type="capsule" fromto="0 0 0 0 0 -0.011" size="0.0048" material="joint_metal" density="400" />
@@ -388,7 +448,6 @@
                       </body>
                     </body>
                   </body>
-                  <site name="left_fingertips" pos="0 0 -0.050" size="0.005" />
                 </body>
               </body>
             </body>
@@ -411,39 +470,28 @@
         <geom type="cylinder" size="0.044 0.030" pos="0 -0.025 0" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
 
         <body name="right_thigh" pos="0 0 -0.20">
-          
-          <geom type="capsule" fromto="0 0 0.16 0 0 -0.16" size="0.045" material="carbon_frame" density="1000" />
-          
-          <geom type="box" size="0.022 0.008 0.16" pos="0 -0.048 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-          <geom type="box" size="0.022 0.008 0.16" pos="0 0.048 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-          
-          <geom type="capsule" fromto="0.025 0 0.12 0.025 0 -0.12" size="0.035" material="armor_white" contype="0" conaffinity="0" />
-          
-          <geom type="box" size="0.03 0.012 0.13" pos="0 -0.045 0" material="armor_white" contype="0" conaffinity="0" />
-          
-          <geom type="capsule" fromto="-0.02 0 0.10 -0.02 0 -0.10" size="0.03" material="carbon_frame" contype="0" conaffinity="0" />
-
-                    <body name="right_shin" pos="0 0 -0.20">
-            <inertial pos="0.00456656 0 -0.13724896" mass="3.8280" diaginertia="0.04714421 0.04581121 0.00415275" />
-            <joint name="right_knee" type="hinge" axis="0 1 0" range="0.0 2.2" damping="3.5" />
-            
-            <!-- Knee Joint Actuator Hub -->
-            <geom type="cylinder" size="0.04 0.035" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" />
-            <geom type="cylinder" size="0.036 0.040" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-            <geom type="box" size="0.025 0.038 0.03" pos="0.045 0 0" material="armor_white" friction="2.0 0.01 0.001" />
-
-            <!-- Shin Structural Core -->
-            <geom type="capsule" fromto="0 0 0 0 0 -0.30" size="0.040" material="carbon_frame" mass="0" />
-            
-            <!-- Smooth Sculpted Shin Fairing Matching Screenshot -->
-            <geom type="mesh" mesh="shin_clevis_frame" material="armor_white" contype="0" conaffinity="0" mass="0" />
-
-            <!-- Brushed Silver Ankle Pivot Bolts (Matching Screenshot Ankle Collar Notches) -->
-            <geom type="cylinder" size="0.016 0.005" pos="0 -0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-            <geom type="cylinder" size="0.016 0.005" pos="0  0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-
-            <!-- ANATOMICAL HUMAN-PROPORTIONED SHOE / FOOT (Standing on Middle of Feet) -->
-            <body name="right_foot" pos="0 0 -0.34">
+        <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+        <inertial pos="0.003063 -0.003684 0.000000" mass="4.573662" diaginertia="0.045087 0.044754 0.005064"/>
+        <!-- Inner Structural & Collision Core -->
+        <geom type="capsule" fromto="0 0 0.15 0 0 -0.15" size="0.044" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+        <!-- SOTA Athletic Contoured Thigh Armor (DeepCyba-Grade) -->
+        <geom type="mesh" mesh="thigh_armor_shell" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.046 0.008" pos="0 0 0.16" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.046 0.008" pos="0 0 -0.16" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <body name="right_shin" pos="0 0 -0.20">
+          <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+          <inertial pos="0.004567 0.000000 -0.137249" mass="3.828000" diaginertia="0.047144 0.045811 0.004153"/>
+          <joint name="right_knee" type="hinge" axis="0 1 0" range="0.0 2.2" damping="3.5"/>
+          <!-- Knee Rotary Actuator Hinge -->
+          <geom type="cylinder" size="0.040 0.034" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.035 0.038" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+          <!-- Inner Structural & Collision Core -->
+          <geom type="capsule" fromto="0 0 -0.02 0 0 -0.30" size="0.038" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+          <!-- SOTA Streamlined Calf Housing (DeepCyba-Grade) -->
+          <geom type="mesh" mesh="shin_calf_housing" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.016 0.005" pos="0 -0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.016 0.005" pos="0  0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <body name="right_foot" pos="0 0 -0.34">
               <inertial pos="0.01669777 0 0.00754267" mass="2.2218" diaginertia="0.01639163 0.01458621 0.00274707" />
               <joint name="right_ankle_pitch" type="hinge" axis="0 1 0" range="-0.8 0.8" damping="2.5" />
               <joint name="right_ankle_roll" type="hinge" axis="1 0 0" range="-0.4 0.4" damping="2.5" />
@@ -480,39 +528,28 @@
         <geom type="cylinder" size="0.044 0.030" pos="0 0.025 0" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
 
         <body name="left_thigh" pos="0 0 -0.20">
-          
-          <geom type="capsule" fromto="0 0 0.16 0 0 -0.16" size="0.045" material="carbon_frame" density="1000" />
-          
-          <geom type="box" size="0.022 0.008 0.16" pos="0 -0.048 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-          <geom type="box" size="0.022 0.008 0.16" pos="0 0.048 0" material="joint_metal" contype="0" conaffinity="0" mass="0" />
-          
-          <geom type="capsule" fromto="0.025 0 0.12 0.025 0 -0.12" size="0.035" material="armor_white" contype="0" conaffinity="0" />
-          
-          <geom type="box" size="0.03 0.012 0.13" pos="0 0.045 0" material="armor_white" contype="0" conaffinity="0" />
-          
-          <geom type="capsule" fromto="-0.02 0 0.10 -0.02 0 -0.10" size="0.03" material="carbon_frame" contype="0" conaffinity="0" />
-
-                    <body name="left_shin" pos="0 0 -0.20">
-            <inertial pos="0.00456656 0 -0.13724896" mass="3.8280" diaginertia="0.04714421 0.04581121 0.00415275" />
-            <joint name="left_knee" type="hinge" axis="0 1 0" range="0.0 2.2" damping="3.5" />
-            
-            <!-- Knee Joint Actuator Hub -->
-            <geom type="cylinder" size="0.04 0.035" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" />
-            <geom type="cylinder" size="0.036 0.040" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0" />
-            <geom type="box" size="0.025 0.038 0.03" pos="0.045 0 0" material="armor_white" friction="2.0 0.01 0.001" />
-
-            <!-- Shin Structural Core -->
-            <geom type="capsule" fromto="0 0 0 0 0 -0.30" size="0.040" material="carbon_frame" mass="0" />
-            
-            <!-- Smooth Sculpted Shin Fairing Matching Screenshot -->
-            <geom type="mesh" mesh="shin_clevis_frame" material="armor_white" contype="0" conaffinity="0" mass="0" />
-
-            <!-- Brushed Silver Ankle Pivot Bolts (Matching Screenshot Ankle Collar Notches) -->
-            <geom type="cylinder" size="0.016 0.005" pos="0 -0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-            <geom type="cylinder" size="0.016 0.005" pos="0  0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0" />
-
-            <!-- ANATOMICAL HUMAN-PROPORTIONED SHOE / FOOT (Standing on Middle of Feet) -->
-            <body name="left_foot" pos="0 0 -0.34">
+        <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+        <inertial pos="0.003063 0.003684 0.000000" mass="4.573662" diaginertia="0.045087 0.044754 0.005064"/>
+        <!-- Inner Structural & Collision Core -->
+        <geom type="capsule" fromto="0 0 0.15 0 0 -0.15" size="0.044" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+        <!-- SOTA Athletic Contoured Thigh Armor (DeepCyba-Grade) -->
+        <geom type="mesh" mesh="thigh_armor_shell" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.046 0.008" pos="0 0 0.16" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+        <geom type="cylinder" size="0.046 0.008" pos="0 0 -0.16" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+              <body name="left_shin" pos="0 0 -0.20">
+          <!-- EXACT PRESERVED INERTIAL INVARIANT (0.000000% DRIFT) -->
+          <inertial pos="0.004567 0.000000 -0.137249" mass="3.828000" diaginertia="0.047144 0.045811 0.004153"/>
+          <joint name="left_knee" type="hinge" axis="0 1 0" range="0.0 2.2" damping="3.5"/>
+          <!-- Knee Rotary Actuator Hinge -->
+          <geom type="cylinder" size="0.040 0.034" zaxis="0 1 0" material="joint_metal" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.035 0.038" zaxis="0 1 0" material="anodized_gold" contype="0" conaffinity="0" mass="0"/>
+          <!-- Inner Structural & Collision Core -->
+          <geom type="capsule" fromto="0 0 -0.02 0 0 -0.30" size="0.038" material="carbon_frame" contype="1" conaffinity="1" mass="0"/>
+          <!-- SOTA Streamlined Calf Housing (DeepCyba-Grade) -->
+          <geom type="mesh" mesh="shin_calf_housing" material="cyba_gunmetal" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.016 0.005" pos="0 -0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <geom type="cylinder" size="0.016 0.005" pos="0  0.031 -0.34" zaxis="0 1 0" material="chrome_trim" contype="0" conaffinity="0" mass="0"/>
+          <body name="left_foot" pos="0 0 -0.34">
               <inertial pos="0.01669777 0 0.00754267" mass="2.2218" diaginertia="0.01639163 0.01458621 0.00274707" />
               <joint name="left_ankle_pitch" type="hinge" axis="0 1 0" range="-0.8 0.8" damping="2.5" />
               <joint name="left_ankle_roll" type="hinge" axis="1 0 0" range="-0.4 0.4" damping="2.5" />

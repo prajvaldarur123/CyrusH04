@@ -28,7 +28,6 @@
     <material name="accent_blue" rgba="0.12 0.4 0.85 1" reflectance="0.3" />
     <material name="sole_rubber" rgba="0.08 0.08 0.09 1" reflectance="0.05" />
     <material name="finger_pad" rgba="0.15 0.15 0.17 1" reflectance="0.1" />
-    <material name="target_glow" rgba="1.0 0.3 0.2 0.7" emission="0.6" />
       <!-- Parametric CAD Human Foot & Shoe Meshes -->
     <material name="shoe_upper" rgba="0.13 0.14 0.16 1.0" specular="0.38" shininess="0.45" />
     <mesh name="human_foot_right" file="human_foot_right.stl" />
@@ -43,11 +42,6 @@
     <geom name="floor" type="plane" size="35 35 0.1" material="grid" friction="1.1 0.005 0.0001" condim="6" solref="0.004 1" solimp="0.95 0.99 0.001 0.5 2" />
     <light directional="true" pos="0 0 4" dir="0 0 -1" />
     <light directional="false" pos="2 2 3" dir="-1 -1 -1" />
-
-    
-    <body name="gaze_target" pos="1.2 0.0 1.5" mocap="true">
-      <geom type="sphere" size="0.04" material="target_glow" contype="0" conaffinity="0" />
-    </body>
 
     
     <body name="r0_pelvis" pos="-6.00 -4.00 0.84">
