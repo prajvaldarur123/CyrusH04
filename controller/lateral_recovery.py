@@ -150,6 +150,15 @@ class LateralRecoveryConfig:
     stage2_defer_quiet_s: float = 0.100     # Sustained |fy_lpf| < 15 N required for deferred Stage-2a snapshot
     stage2_defer_timeout_s: float = 1.500   # Max wait before forced Stage-2a snapshot / stability check
 
+    # --- G3-P2-D4 Priority-2: Opposite-Side Wide-Stance Initialization & Post-Push Settling ---
+    wide_launch_dy_thresh_m: float = 0.34   # Physical stance width threshold classifying wide-stance launch
+    wide_sw1_hp_offset_deg: float = -6.0    # Fix A: smooth SWING_1 forward hip-pitch placement (wide launch only)
+    wide_sw1_hp_ramp_s: float = 0.47        # Fix A: normalized SWING_1 phase (s_p) for cosine ramp-in
+    land2_post_push_dy_guard_m: float = 0.54  # Fix B2: post-push LAND_2 stance-width splits guard threshold
+    land2_post_push_dy_span_m: float = 0.06   # Fix B2: smooth abduction clamp span above dy_guard
+    land2_post_push_out_hr_cap: float = 0.14  # Fix B2: max outward hip-roll magnitude at full guard engagement
+    land2_post_push_tr_hr_cap: float = 0.18   # Fix B2: max trailing hip-roll magnitude at full guard engagement
+
 
 def _rhp_smooth_td(s: float) -> float:
     """Frozen M11-SmoothTD reference hip pitch trajectory for Step-1 swing."""
@@ -410,6 +419,7 @@ class LateralPushRecovery:
         self._parity_fy_fn: Optional[Callable[[float], float]] = None
 
         # Recovery sequence state
+        self._launched_from_wide: bool = False
         self._t_onset: float = 0.0
         self._t_detect: float = 0.0
         self._phase: str = "PRE"
@@ -998,8 +1008,10 @@ class LateralPushRecovery:
                     self.stance_state = "NARROW"
                     self._reset_wide_stance_ankle_lpf()
 
-    def _activate(self, step_dir: int, t_onset: float, t_detect: float, ctrl=None):
+    def _activate(self, step_dir: int, t_onset: float, t_detect: float, ctrl=None, data: Optional[mujoco.MjData] = None):
         self._capture_base_nominal_if_needed(ctrl)
+        dy_launch = self._physical_stance_width_m(data)
+        self._launched_from_wide = bool(dy_launch is not None and dy_launch > self.cfg.wide_launch_dy_thresh_m)
         self.mode = "RECOVERY"
         self.step_dir = int(step_dir)
         self.out_side = "right" if self.step_dir < 0 else "left"
@@ -1057,19 +1069,19 @@ class LateralPushRecovery:
                     self._compute_directional_mos_y(data, st, self.step_dir, dt)
                 return
             if self.stance_state == "NARROW":
-                self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl)
+                self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl, data=data)
                 return
             # INACTIVE(wide): opposite-side immediate (w/ feasibility); same-side stability-gated
             if s_dir == -self.step_dir:
                 if self._can_safely_launch_recovery(data, st, s_dir):
                     self._preempt_count += 1
                     self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
-                    self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl)
+                    self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl, data=data)
             else:
                 if (not self._same_side_stability_ok(data, st, s_dir, dt)) and self._can_safely_launch_recovery(data, st, s_dir):
                     self._preempt_count += 1
                     self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
-                    self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl)
+                    self._activate(step_dir=s_dir, t_onset=t_onset_est, t_detect=sim_t, ctrl=ctrl, data=data)
             return
 
         # 2. Active RECOVERY: safe subphase interruption & airborne pending-preempt protection
@@ -1093,7 +1105,7 @@ class LateralPushRecovery:
                 elif self._can_safely_launch_recovery(data, st, opp_dir):
                     self._preempt_count += 1
                     self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
-                    self._activate(step_dir=opp_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl)
+                    self._activate(step_dir=opp_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl, data=data)
                     return
 
             # Execute latched pending preemption as soon as grounded touchdown is reached
@@ -1102,7 +1114,7 @@ class LateralPushRecovery:
                 if (p_dir * float(self.observer.fy_lpf)) >= 0.5 * self.cfg.start_force_thresh_N and self._can_safely_launch_recovery(data, st, p_dir):
                     self._preempt_count += 1
                     self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
-                    self._activate(step_dir=p_dir, t_onset=p_ons, t_detect=sim_t, ctrl=ctrl)
+                    self._activate(step_dir=p_dir, t_onset=p_ons, t_detect=sim_t, ctrl=ctrl, data=data)
                     return
                 elif (p_dir * float(self.observer.fy_lpf)) < self.cfg.retire_fy_max_N:
                     self._pending_preempt = None
@@ -1131,7 +1143,7 @@ class LateralPushRecovery:
                     from_blend = (self.mode == "HANDOFF_BLEND")
                     self._preempt_count += 1
                     self._retire_active_recovery_for_preempt(ctrl, from_blend=from_blend)
-                    self._activate(step_dir=opp_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl)
+                    self._activate(step_dir=opp_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl, data=data)
                     return
 
             # 3b. Same-side stability-gated preemption (all 4 gates must hold to absorb passively)
@@ -1152,7 +1164,7 @@ class LateralPushRecovery:
                     from_blend = (self.mode == "HANDOFF_BLEND")
                     self._preempt_count += 1
                     self._retire_active_recovery_for_preempt(ctrl, from_blend=from_blend)
-                    self._activate(step_dir=same_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl)
+                    self._activate(step_dir=same_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl, data=data)
                     return
 
     def apply_swing_debounce(self, st: dict, dt: float, step_state: str, fz_exit: float):
@@ -1851,7 +1863,12 @@ class LateralPushRecovery:
                 u[out_hy] = 0.0
                 u[out_hr] = float(a_hr * out_hr_sw)
                 u[out_k] = float(np.clip(ok, 0.03, 2.30))
-                u[out_hp] = float(np.clip(ohp + 0.6 * pitch_rad, -1.30, 0.75))
+                ohp_cmd = ohp + 0.6 * pitch_rad
+                if self._launched_from_wide:
+                    # G3-P2-D4 Fix A: smooth forward hip-pitch placement on wide-stance launch
+                    w_hp = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s_p / max(self.cfg.wide_sw1_hp_ramp_s, 1e-6))))
+                    ohp_cmd += w_hp * math.radians(self.cfg.wide_sw1_hp_offset_deg)
+                u[out_hp] = float(np.clip(ohp_cmd, -1.30, 0.75))
 
                 ap_sw = -0.45 * ok_base
                 ar_sw = -0.35 * (a_hr * out_hr_sw)
@@ -2172,6 +2189,9 @@ class LateralPushRecovery:
                                 for an, qv in zip(self._LEG_ACT_NAMES, q_mean_win):
                                     if an != skip_act:
                                         ctrl.nominal_pose[an] = float(qv)
+                                    elif self._base_nominal_pose is not None and skip_act in self._base_nominal_pose:
+                                        # G3-P2-D4 Fix B1: restore neutral base hip-roll nominal instead of stale Push-1 offset
+                                        ctrl.nominal_pose[skip_act] = float(self._base_nominal_pose[skip_act])
                             self.mode = "HANDOFF_BLEND"
 
                     # Cosine blend u_rec -> u_bal over blend_T = 0.60 s
@@ -2207,6 +2227,21 @@ class LateralPushRecovery:
                                 u_pres = float(np.clip(-s * u_pres_mag, tr_hr_lo, tr_hr_hi))
                                 u[tr_hr] = float((1.0 - a_rel) * u_base + a_rel * u_pres)
 
+                        # G3-P2-D4 Fix B2: Post-push LAND_2 stance-width splits guard (dy > 0.54 m)
+                        if (not self._parity_active) and push_ended:
+                            dy_now = self._physical_stance_width_m(data)
+                            if dy_now is not None and dy_now > self.cfg.land2_post_push_dy_guard_m:
+                                ex = min(
+                                    1.0,
+                                    (dy_now - self.cfg.land2_post_push_dy_guard_m) / max(self.cfg.land2_post_push_dy_span_m, 1e-6),
+                                )
+                                max_o = (1.0 - ex) * self.cfg.out_hr_step2_sw_mag + ex * self.cfg.land2_post_push_out_hr_cap
+                                max_t = (1.0 - ex) * 0.55 + ex * self.cfg.land2_post_push_tr_hr_cap
+                                if s * u[out_hr] > max_o:
+                                    u[out_hr] = float(s * max_o)
+                                if (-s) * u[tr_hr] > max_t:
+                                    u[tr_hr] = float(-s * max_t)
+
         # Smooth command slew when preempting out of HANDOFF_BLEND (no blend restart, zero jump)
         if self._preempt_slew_u0 is not None:
             self._preempt_slew_elapsed += max(0.0, dt)
@@ -2223,6 +2258,7 @@ class LateralPushRecovery:
         return {
             "mode": self.mode,
             "stance_state": self.stance_state,
+            "launched_from_wide": self._launched_from_wide,
             "step_dir": self.step_dir,
             "out_side": self.out_side,
             "trail_side": self.trail_side,
