@@ -161,6 +161,20 @@ class LateralRecoveryConfig:
     land2_post_push_out_hr_cap: float = 0.14  # Fix B2: max outward hip-roll magnitude at full guard engagement
     land2_post_push_tr_hr_cap: float = 0.18   # Fix B2: max trailing hip-roll magnitude at full guard engagement
 
+    # --- G3-P2-E2: 30-deg Oblique Diagonal Foot Placement (P5_mild, PRE-latched, >32 N deadband) ---
+    oblique_fx_pre_t_lo_s: float = 0.06       # Grounded PRE averaging window start (s)
+    oblique_fx_pre_t_hi_s: float = 0.35       # Grounded PRE averaging window end (s, before SWING_1 liftoff)
+    oblique_fx_deadband_N: float = 32.0       # Deadband (0 ticks on 0 deg <=0.11 N & 15 deg ~27.3 N; active on 30 deg ~52.6 N)
+    oblique_sw1_k_fwd: float = 0.0055         # SWING_1 forward (+X) hip-pitch placement gain (rad/N)
+    oblique_sw1_k_bwd: float = 0.0040         # SWING_1 backward (-X) hip-pitch placement gain (rad/N)
+    oblique_tr_k_fwd: float = 0.0030          # TRAIL_PLACE forward (+X) hip-pitch placement gain (rad/N)
+    oblique_tr_k_bwd: float = 0.0050          # TRAIL_PLACE backward (-X) hip-pitch placement gain (rad/N)
+    oblique_tr_kvx_bwd: float = 0.30          # TRAIL_PLACE backward (-X) sagittal velocity gain (rad/(m/s))
+    oblique_sw2_k_fwd: float = 0.0045         # SWING_2 forward (+X) hip-pitch placement gain (rad/N)
+    oblique_sw2_k_bwd: float = 0.0075         # SWING_2 backward (-X) hip-pitch placement gain (rad/N)
+    oblique_sw2_kvx_fwd: float = 0.45         # SWING_2 forward (+X) sagittal velocity gain (rad/(m/s))
+    oblique_sw2_kvx_bwd: float = 0.70         # SWING_2 backward (-X) sagittal velocity gain (rad/(m/s))
+
 
 def _rhp_smooth_td(s: float) -> float:
     """Frozen M11-SmoothTD reference hip pitch trajectory for Step-1 swing."""
@@ -422,6 +436,11 @@ class LateralPushRecovery:
 
         # Recovery sequence state
         self._launched_from_wide: bool = False
+        self._fx_pre_sum: float = 0.0
+        self._fx_pre_cnt: int = 0
+        self._fx_pre_N: float = 0.0
+        self._fx_pre_latched: bool = False
+        self._oblique_active_ticks: int = 0
         self._t_onset: float = 0.0
         self._t_detect: float = 0.0
         self._phase: str = "PRE"
@@ -1014,6 +1033,11 @@ class LateralPushRecovery:
         self._capture_base_nominal_if_needed(ctrl)
         dy_launch = self._physical_stance_width_m(data)
         self._launched_from_wide = bool(dy_launch is not None and dy_launch > self.cfg.wide_launch_dy_thresh_m)
+        self._fx_pre_sum = 0.0
+        self._fx_pre_cnt = 0
+        self._fx_pre_N = 0.0
+        self._fx_pre_latched = False
+        self._oblique_active_ticks = 0
         self.mode = "RECOVERY"
         self.step_dir = int(step_dir)
         self.out_side = "right" if self.step_dir < 0 else "left"
@@ -1794,6 +1818,27 @@ class LateralPushRecovery:
         out_hr_lo, out_hr_hi = (-0.59, 0.20) if s < 0.0 else (-0.20, 0.59)
         tr_hr_lo, tr_hr_hi = (-0.55, 0.45) if s < 0.0 else (-0.45, 0.55)
 
+        # G3-P2-E2: Accumulate grounded PRE sagittal force estimate and latch once PRE exits
+        if self._phase == "PRE":
+            if self.cfg.oblique_fx_pre_t_lo_s - 1e-9 <= t_el <= self.cfg.oblique_fx_pre_t_hi_s + 1e-9:
+                self._fx_pre_sum += float(self.observer.fx_lpf)
+                self._fx_pre_cnt += 1
+        elif not self._fx_pre_latched:
+            self._fx_pre_N = (self._fx_pre_sum / self._fx_pre_cnt) if self._fx_pre_cnt > 0 else 0.0
+            self._fx_pre_latched = True
+
+        oblique_active = (
+            self._fx_pre_latched
+            and (not self._parity_active)
+            and (abs(self._fx_pre_N) > self.cfg.oblique_fx_deadband_N)
+        )
+        oblique_fx_eff = (
+            math.copysign(abs(self._fx_pre_N) - self.cfg.oblique_fx_deadband_N, self._fx_pre_N)
+            if oblique_active
+            else 0.0
+        )
+        oblique_is_fwd = oblique_fx_eff > 0.0
+
         if self._phase == "PRE":
             u[tr_hy] = float(np.clip(-0.35 * yaw_rad - 0.06 * yaw_vel, -0.5, 0.5))
             u[out_hy] = float(np.clip(-0.35 * yaw_rad - 0.06 * yaw_vel, -0.5, 0.5))
@@ -1877,6 +1922,13 @@ class LateralPushRecovery:
                     w_hp = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s_p / max(self.cfg.wide_sw1_hp_ramp_s, 1e-6))))
                     ohp_cmd += w_hp * math.radians(self.cfg.wide_sw1_hp_offset_deg)
                 u[out_hp] = float(np.clip(ohp_cmd, -1.30, 0.75))
+                if oblique_active:
+                    # G3-P2-E2: diagonal SWING_1 hip-pitch placement (inactive when |fx_pre| <= 32 N or parity)
+                    self._oblique_active_ticks += 1
+                    w_ob1 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s_p / 0.50)))
+                    k_sw1 = self.cfg.oblique_sw1_k_fwd if oblique_is_fwd else self.cfg.oblique_sw1_k_bwd
+                    dhp_ob1 = float(np.clip(-k_sw1 * oblique_fx_eff, -0.30, 0.30))
+                    u[out_hp] = float(np.clip(u[out_hp] + w_ob1 * dhp_ob1, -1.30, 0.75))
 
                 ap_sw = -0.45 * ok_base
                 ar_sw = -0.35 * (a_hr * out_hr_sw)
@@ -2014,6 +2066,15 @@ class LateralPushRecovery:
                     u[tr_hr] = float(np.clip((1.0 - a_tr) * self._q_trail_t0[1] + a_tr * trail_hr_place, -0.55, 0.55))
                     u[tr_k] = tr_kc
                     u[tr_hp] = float(np.clip(-0.52 * tr_kc + 0.65 * pitch_rad + 0.08 * pitch_vel, -1.30, 0.75))
+                    if oblique_active:
+                        # G3-P2-E2: diagonal TRAIL_PLACE hip-pitch placement
+                        self._oblique_active_ticks += 1
+                        s_tr_ob = min(1.0, self._t_seq / self.cfg.T_trail_sw_s)
+                        w_tr_ob = 0.5 * (1.0 - math.cos(math.pi * s_tr_ob))
+                        k_tr = self.cfg.oblique_tr_k_fwd if oblique_is_fwd else self.cfg.oblique_tr_k_bwd
+                        vx_term = 0.0 if oblique_is_fwd else (self.cfg.oblique_tr_kvx_bwd * com_vx)
+                        dhp_tr = float(np.clip(-k_tr * oblique_fx_eff - vx_term, -0.25, 0.45))
+                        u[tr_hp] = float(np.clip(u[tr_hp] + w_tr_ob * dhp_tr, -1.30, 0.75))
                     u[tr_ap] = float(np.clip((1.0 - a_tr) * self._q_trail_t0[4] + a_tr * ap_flat_tr, -0.75, 0.75))
                     u[tr_ar] = float(np.clip((1.0 - a_tr) * self._q_trail_t0[5] + a_tr * ar_flat_tr, -0.38, 0.38))
 
@@ -2072,6 +2133,15 @@ class LateralPushRecovery:
                     else:
                         u[out_ap] = float(np.clip(ap_sw2, -0.75, 0.75))
                         u[out_ar] = float(np.clip(ar_sw2, -0.38, 0.38))
+                    if oblique_active:
+                        # G3-P2-E2: diagonal SWING_2 hip-pitch placement + level-foot ankle pitch compensation
+                        self._oblique_active_ticks += 1
+                        w_ob2 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s2 / 0.50)))
+                        k_sw2 = self.cfg.oblique_sw2_k_fwd if oblique_is_fwd else self.cfg.oblique_sw2_k_bwd
+                        kvx_sw2 = self.cfg.oblique_sw2_kvx_fwd if oblique_is_fwd else self.cfg.oblique_sw2_kvx_bwd
+                        dhp_ob2 = float(np.clip(-k_sw2 * oblique_fx_eff - kvx_sw2 * com_vx, -0.40, 0.55))
+                        u[out_hp] = float(np.clip(u[out_hp] + w_ob2 * dhp_ob2, -1.30, 0.75))
+                        u[out_ap] = float(np.clip(u[out_ap] - 0.5 * w_ob2 * dhp_ob2, -0.75, 0.75))
 
                 elif self._seq == "LAND_2":
                     q_out_hr = float(data.qpos[out_q[1]])
@@ -2274,6 +2344,9 @@ class LateralPushRecovery:
             "seq": self._seq,
             "fy_ext_lpf": float(self.observer.fy_lpf),
             "fx_ext_lpf": float(self.observer.fx_lpf),
+            "fx_pre_N": float(self._fx_pre_N),
+            "fx_pre_latched": bool(self._fx_pre_latched),
+            "oblique_active_ticks": int(self._oblique_active_ticks),
             "t_onset_est": float(self._t_onset),
             "t_detect": float(self._t_detect),
             "t_ho": self._t_ho,
