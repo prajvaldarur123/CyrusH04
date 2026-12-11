@@ -599,9 +599,9 @@ class CyrusBalanceController:
             if lat_rec.mode in ("POST_HO_SETTLE", "RELEASE_CLEANUP"):
                 lat_rec.yield_to_balance(self, data, st)
             elif lat_rec.is_inactive and lat_rec.stance_state == "WIDE" and not lat_rec.yield_relax_active:
-                lat_rec.start_wide_stance_yield_relaxation(self)
+                lat_rec.start_wide_stance_yield_relaxation(self, st=st)
         if lat_rec.yield_relax_active:
-            lat_rec.step_yield_nominal_relaxation(self, dt)
+            lat_rec.step_yield_nominal_relaxation(self, dt, data=data, st=st)
 
     def compute_control(self, data: mujoco.MjData, gesture_offsets: dict = None) -> np.ndarray:
         """
@@ -892,8 +892,9 @@ class CyrusBalanceController:
                 if act_name in self.act_map:
                     targets[self.act_map[act_name]] += offset
 
-        # Direction-agnostic lateral push recovery & post-handoff settling (no-op when INACTIVE)
-        if lat_rec is not None and not lat_rec.is_inactive:
+        # Direction-agnostic lateral push recovery, post-handoff settling, and INACTIVE(WIDE) M48 brief-loss CoP continuity
+        # (strictly skipped in INACTIVE(NARROW) for bit-identical non-regression)
+        if lat_rec is not None and (not lat_rec.is_inactive or lat_rec.stance_state == "WIDE"):
             targets = lat_rec.post_control_shape(
                 self, data, st, targets, dt, pelvis_roll, roll_vel, gesture_offsets=gesture_offsets
             )

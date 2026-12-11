@@ -453,6 +453,7 @@ class LateralPushRecovery:
 
         # Post-HO M46/M47/M48/M54 state
         self._contact_loss_s = {"right": 0.0, "left": 0.0}
+        self._unload_confirm_s = {"right": 0.0, "left": 0.0}
         self._single_sup_s: float = 0.0
         self._held_lat_cop: Optional[np.ndarray] = None
         self._cop_hold_active: bool = False
@@ -498,6 +499,16 @@ class LateralPushRecovery:
         self._lpf_init_jump_deg: float = 0.0
         self._lpf_max_blendout_du_deg: float = 0.0
         self._lpf_prev_applied: Optional[float] = None
+
+        # G3-P2-D2c: Wide-stance ankle-roll feedback LPF (strictly INACTIVE(WIDE) + IDLE)
+        self._wide_ar_lpf_state: str = "OFF"
+        self._wide_ar_lpf_filt = {"left": None, "right": None}
+        self._wide_ar_lpf_raw = {"left": 0.0, "right": 0.0}
+        self._wide_ar_lpf_prev_applied = {"left": None, "right": None}
+        self._wide_ar_lpf_prev_raw = {"left": None, "right": None}
+        self._wide_ar_lpf_init_jump_deg: float = 0.0
+        self._wide_ar_lpf_max_du_raw_deg: float = 0.0
+        self._wide_ar_lpf_max_du_filt_deg: float = 0.0
 
         # Per-tick scratch values shared between pre_control and post_control
         self._tick_u_trim: float = 0.0
@@ -684,6 +695,7 @@ class LateralPushRecovery:
     def _clear_post_ho_runtime_state(self):
         """Clears all M46/M47/M48/M54/G2/G3-L4/LPF/Stage-2a/retirement runtime fields."""
         self._contact_loss_s = {"right": 0.0, "left": 0.0}
+        self._unload_confirm_s = {"right": 0.0, "left": 0.0}
         self._single_sup_s = 0.0
         self._held_lat_cop = None
         self._cop_hold_active = False
@@ -710,10 +722,67 @@ class LateralPushRecovery:
         self._lpf_delta_filt = 0.0
         self._lpf_blend_s = 0.0
         self._lpf_prev_applied = None
+        self._reset_wide_stance_ankle_lpf()
         self._tick_u_trim = 0.0
         self._tick_in_stage4 = False
         self._tick_trail_out_z_mm = float("nan")
         self._retire_streak_s = 0.0
+
+    def _reset_wide_stance_ankle_lpf(self):
+        """Clears the INACTIVE(WIDE) ankle-roll feedback LPF so re-entry initializes bumplessly."""
+        self._wide_ar_lpf_state = "OFF"
+        self._wide_ar_lpf_filt["left"] = None
+        self._wide_ar_lpf_filt["right"] = None
+        self._wide_ar_lpf_raw["left"] = 0.0
+        self._wide_ar_lpf_raw["right"] = 0.0
+        self._wide_ar_lpf_prev_applied["left"] = None
+        self._wide_ar_lpf_prev_applied["right"] = None
+        self._wide_ar_lpf_prev_raw["left"] = None
+        self._wide_ar_lpf_prev_raw["right"] = None
+
+    def _apply_wide_stance_ankle_lpf(self, ctrl, targets: np.ndarray, dt: float):
+        """
+        G3-P2-D2c: Applies the 50 ms first-order LPF (tau = cfg.g3l_lpf_tau_s) to the ankle-roll
+        feedback correction delta_u = u_ar - u_ar_nominal for both ankles, strictly when
+        mode == "INACTIVE" and stance_state == "WIDE" and ctrl.step_state == "IDLE".
+        Initializes bumplessly on entry, preserves nominal_pose, and clears on stepping/mode exit.
+        """
+        tau_s = max(float(self.cfg.g3l_lpf_tau_s), 1e-6)
+        alpha = 1.0 - math.exp(-dt / tau_s) if dt > 0.0 else 0.0
+        init_tick = False
+        for side, nm in (("left", "left_ankle_roll_act"), ("right", "right_ankle_roll_act")):
+            ai = self.act_map[nm]
+            nom_ar = float(ctrl.nominal_pose[nm])
+            delta_raw = float(targets[ai]) - nom_ar
+            self._wide_ar_lpf_raw[side] = delta_raw
+
+            prev_raw = self._wide_ar_lpf_prev_raw[side]
+            if prev_raw is not None:
+                du_raw_deg = abs(math.degrees(delta_raw - prev_raw))
+                if du_raw_deg > self._wide_ar_lpf_max_du_raw_deg:
+                    self._wide_ar_lpf_max_du_raw_deg = du_raw_deg
+            self._wide_ar_lpf_prev_raw[side] = delta_raw
+
+            if self._wide_ar_lpf_filt[side] is None:
+                self._wide_ar_lpf_filt[side] = delta_raw
+                init_tick = True
+                delta_applied = delta_raw
+                jump_deg = abs(math.degrees(delta_applied - delta_raw))
+                if jump_deg > self._wide_ar_lpf_init_jump_deg:
+                    self._wide_ar_lpf_init_jump_deg = jump_deg
+            else:
+                self._wide_ar_lpf_filt[side] = (1.0 - alpha) * self._wide_ar_lpf_filt[side] + alpha * delta_raw
+                delta_applied = float(self._wide_ar_lpf_filt[side])
+                targets[ai] = np.float32(nom_ar + delta_applied)
+
+            prev_app = self._wide_ar_lpf_prev_applied[side]
+            if prev_app is not None:
+                du_filt_deg = abs(math.degrees(delta_applied - prev_app))
+                if du_filt_deg > self._wide_ar_lpf_max_du_filt_deg:
+                    self._wide_ar_lpf_max_du_filt_deg = du_filt_deg
+            self._wide_ar_lpf_prev_applied[side] = delta_applied
+
+        self._wide_ar_lpf_state = "INIT" if init_tick else "ACTIVE"
 
     def _compute_directional_mos_y(self, data: mujoco.MjData, st: dict, push_dir: int, dt: float) -> Tuple[float, float]:
         """
@@ -828,14 +897,32 @@ class LateralPushRecovery:
             self._preempt_slew_u0 = None
             self._preempt_slew_elapsed = 0.0
 
+    def _is_swing_foot_confirmed_unloaded(self, side: Optional[str], st: Optional[dict]) -> bool:
+        """
+        Multi-sample unload confirmation: requires fz_swing < 20 N held continuously for
+        at least swing_debounce_s (10 ms) so an isolated low-force flicker never triggers
+        an instantaneous nominal snap on a physically grounded foot.
+        """
+        if side not in ("left", "right") or st is None:
+            return False
+        fz_sw = float(st["fz_left"] if side == "left" else st["fz_right"])
+        return (fz_sw < 20.0) and (self._unload_confirm_s.get(side, 0.0) >= self.cfg.swing_debounce_s - 1e-9)
+
+    def _physical_stance_width_m(self, data: Optional[mujoco.MjData]) -> Optional[float]:
+        if data is None:
+            return None
+        return abs(float(data.geom_xpos[self.lf_gid][1] - data.geom_xpos[self.rf_gid][1]))
+
     def yield_to_balance(self, ctrl, data: mujoco.MjData, st: dict):
         """
         Path C Emergency Yield: invoked synchronously by balance.py's arbitration helper
         on the EXACT tick ctrl.step_state leaves IDLE during POST_HO_SETTLE or RELEASE_CLEANUP.
         Immediately surrenders ownership (0 ms conflict) while preserving smooth commands.
         """
+        unload_snap = dict(self._unload_confirm_s)
         self._fold_post_ho_offsets_into_nominal(ctrl)
         self._clear_post_ho_runtime_state()
+        self._unload_confirm_s = unload_snap
         self.mode = "INACTIVE"
         self.stance_state = "WIDE"
         self._release_elapsed_s = 0.0
@@ -844,30 +931,42 @@ class LateralPushRecovery:
         self._preempt_opp_streak_s = 0.0
         self._preempt_same_streak_s = 0.0
         self._yield_count += 1
-        self.start_wide_stance_yield_relaxation(ctrl)
+        self.start_wide_stance_yield_relaxation(ctrl, st=st)
 
-    def start_wide_stance_yield_relaxation(self, ctrl):
+    def start_wide_stance_yield_relaxation(self, ctrl, st: Optional[dict] = None):
         """
-        Releases unloaded swing leg immediately to _base_nominal_pose and arms
-        rate-limited (<= 30 deg/s) grounded-leg nominal relaxation during balance.py stepping.
+        Releases swing leg immediately to _base_nominal_pose ONLY if confirmed unloaded
+        (fz_swing < 20 N for >= 10 ms); otherwise arms smooth rate-limited (<= 30 deg/s)
+        relaxation for both legs so a loaded foot never suffers an instantaneous snap.
         """
         if ctrl is None or self._base_nominal_pose is None:
             return
         self._yield_relax_active = True
         sw = getattr(ctrl, "swing_leg", None)
-        if sw in ("left", "right"):
+        if self._is_swing_foot_confirmed_unloaded(sw, st):
             for suf in self._LEG_SUFFIXES:
                 nm = f"{sw}_{suf}_act"
                 if nm in self._base_nominal_pose and nm in ctrl.nominal_pose:
                     ctrl.nominal_pose[nm] = float(self._base_nominal_pose[nm])
 
-    def step_yield_nominal_relaxation(self, ctrl, dt: float):
-        """Rate-limited relaxation of grounded-leg nominal_pose back toward _base_nominal_pose."""
+    def step_yield_nominal_relaxation(
+        self,
+        ctrl,
+        dt: float,
+        data: Optional[mujoco.MjData] = None,
+        st: Optional[dict] = None,
+    ):
+        """
+        Rate-limited (<= 30 deg/s) relaxation of nominal_pose back toward _base_nominal_pose.
+        Only confirmed-unloaded swing legs release immediately; stance_state transitions to
+        NARROW only when physical foot separation has actually narrowed (< 0.34 m).
+        """
         if not self._yield_relax_active or ctrl is None or self._base_nominal_pose is None:
             self._yield_relax_active = False
             return
         max_step = math.radians(self.cfg.yield_slew_rate_dps) * max(dt, 0.0)
         sw = getattr(ctrl, "swing_leg", None) if ctrl.step_state != "IDLE" else None
+        sw_unloaded = self._is_swing_foot_confirmed_unloaded(sw, st)
         max_rem = 0.0
         for side in ("right", "left"):
             for suf in self._LEG_SUFFIXES:
@@ -876,7 +975,7 @@ class LateralPushRecovery:
                     continue
                 tgt = float(self._base_nominal_pose[nm])
                 cur = float(ctrl.nominal_pose[nm])
-                if side == sw:
+                if side == sw and sw_unloaded:
                     ctrl.nominal_pose[nm] = tgt
                 else:
                     diff = tgt - cur
@@ -887,7 +986,17 @@ class LateralPushRecovery:
                         max_rem = max(max_rem, abs(tgt - ctrl.nominal_pose[nm]))
         if max_rem <= 1e-6:
             self._yield_relax_active = False
-            self.stance_state = "NARROW"
+            # Only transition WIDE -> NARROW once stepping has settled in double support AND physical feet narrowed (< 0.34 m)
+            if (
+                ctrl.step_state == "IDLE"
+                and st is not None
+                and st.get("support_valid", False)
+                and len(st.get("supporting_feet", ())) == 2
+            ):
+                sw_m = self._physical_stance_width_m(data)
+                if sw_m is not None and sw_m < 0.34:
+                    self.stance_state = "NARROW"
+                    self._reset_wide_stance_ankle_lpf()
 
     def _activate(self, step_dir: int, t_onset: float, t_detect: float, ctrl=None):
         self._capture_base_nominal_if_needed(ctrl)
@@ -1048,10 +1157,12 @@ class LateralPushRecovery:
 
     def apply_swing_debounce(self, st: dict, dt: float, step_state: str, fz_exit: float):
         """
-        Frozen M47 10 ms contact-loss debounce on SWING trigger.
-        Active ONLY after lateral handoff (post_ho_armed). No-op otherwise.
+        Frozen M47 10 ms contact-loss debounce on SWING trigger, extended to INACTIVE(WIDE)
+        so single-tick (< 10 ms) wide-stance contact flickers never collapse MoS and false-trigger
+        SWING, while genuine >= 10 ms foot liftoffs still trigger stepping normally.
+        Strictly a no-op in INACTIVE(NARROW) (zero narrow-stance regression).
         """
-        if not self.post_ho_armed:
+        if not (self.post_ho_armed or self.stance_state == "WIDE"):
             return
         if st["fz_right"] <= fz_exit:
             self._contact_loss_s["right"] += dt
@@ -1061,6 +1172,16 @@ class LateralPushRecovery:
             self._contact_loss_s["left"] += dt
         else:
             self._contact_loss_s["left"] = 0.0
+
+        # Multi-sample low-load confirmation (< 20 N for >= swing_debounce_s = 10 ms)
+        if st["fz_right"] < 20.0:
+            self._unload_confirm_s["right"] += dt
+        else:
+            self._unload_confirm_s["right"] = 0.0
+        if st["fz_left"] < 20.0:
+            self._unload_confirm_s["left"] += dt
+        else:
+            self._unload_confirm_s["left"] = 0.0
 
         if st["support_valid"] and len(st["supporting_feet"]) == 1:
             self._single_sup_s += dt
@@ -1098,6 +1219,22 @@ class LateralPushRecovery:
         self._tick_trail_out_z_mm = float("nan")
         self._tick_dt = dt
 
+        # Update INACTIVE(WIDE) -> INACTIVE(NARROW) only once feet physically settle narrow (< 0.34 m) in double support
+        if self.mode == "INACTIVE" and self.stance_state == "WIDE" and not self._yield_relax_active:
+            if ctrl.step_state == "IDLE" and st["support_valid"] and len(st["supporting_feet"]) == 2:
+                sw_m = self._physical_stance_width_m(data)
+                if sw_m is not None and sw_m < 0.34:
+                    self.stance_state = "NARROW"
+                    self._reset_wide_stance_ankle_lpf()
+                    self._contact_loss_s = {"right": 0.0, "left": 0.0}
+                    self._unload_confirm_s = {"right": 0.0, "left": 0.0}
+                    self._single_sup_s = 0.0
+                    self._held_lat_cop = None
+                    self._cop_hold_active = False
+                    self._cop_resume_s_elapsed = -1.0
+                    self._cop_cont_mode = "NORMAL"
+            return
+
         # Smooth kp_hip_cop_y cosine ramp during RELEASE_CLEANUP (atomic fold already completed)
         if self.mode == "RELEASE_CLEANUP":
             if ctrl.step_state != "IDLE":
@@ -1110,6 +1247,9 @@ class LateralPushRecovery:
                 self.mode = "INACTIVE"
                 self.stance_state = "WIDE"
                 self._release_kp_scale = 1.0
+                self._contact_loss_s = {"right": 0.0, "left": 0.0}
+                self._unload_confirm_s = {"right": 0.0, "left": 0.0}
+                self._single_sup_s = 0.0
                 self._retire_count += 1
             return
 
@@ -1373,7 +1513,21 @@ class LateralPushRecovery:
         and G2_R1_PARA trim). Strictly a no-op when INACTIVE or RELEASE_CLEANUP.
         """
         if self.mode in ("INACTIVE", "RELEASE_CLEANUP"):
+            # In WIDE stance (INACTIVE(WIDE) / RELEASE_CLEANUP), run companion M48
+            # brief-loss (< 10 ms) CoP continuity paired with M47. Strictly a no-op during
+            # normal double support and strictly skipped in INACTIVE(NARROW). G2/M54/G3-L4 remain off.
+            if self.stance_state == "WIDE":
+                self._update_post_ho_cop_continuity(
+                    ctrl, st, targets, dt, pelvis_roll, roll_vel, gesture_offsets, apply_override=True
+                )
+            # G3-P2-D2c: Bumpless 50 ms ankle-roll feedback LPF strictly in INACTIVE(WIDE) + IDLE
+            if self.mode == "INACTIVE" and self.stance_state == "WIDE" and ctrl.step_state == "IDLE":
+                self._apply_wide_stance_ankle_lpf(ctrl, targets, dt)
+            else:
+                self._reset_wide_stance_ankle_lpf()
             return targets
+
+        self._reset_wide_stance_ankle_lpf()
 
         # 1. Active Recovery or Handoff Blend
         if self.mode in ("RECOVERY", "HANDOFF_BLEND"):
@@ -1468,6 +1622,9 @@ class LateralPushRecovery:
         apply_override: bool,
     ):
         if ctrl.step_state != "IDLE":
+            self._cop_hold_active = False
+            self._cop_resume_s_elapsed = -1.0
+            self._cop_cont_mode = "NORMAL"
             return
 
         sup_feet = st["supporting_feet"]
@@ -2084,6 +2241,18 @@ class LateralPushRecovery:
             "lpf_state": self._lpf_state,
             "lpf_init_jump_deg": self._lpf_init_jump_deg,
             "lpf_max_blendout_du_deg": self._lpf_max_blendout_du_deg,
+            "wide_ar_lpf_state": self._wide_ar_lpf_state,
+            "wide_ar_lpf_raw_left_deg": math.degrees(self._wide_ar_lpf_raw["left"]),
+            "wide_ar_lpf_raw_right_deg": math.degrees(self._wide_ar_lpf_raw["right"]),
+            "wide_ar_lpf_filt_left_deg": (
+                math.degrees(self._wide_ar_lpf_filt["left"]) if self._wide_ar_lpf_filt["left"] is not None else 0.0
+            ),
+            "wide_ar_lpf_filt_right_deg": (
+                math.degrees(self._wide_ar_lpf_filt["right"]) if self._wide_ar_lpf_filt["right"] is not None else 0.0
+            ),
+            "wide_ar_lpf_init_jump_deg": self._wide_ar_lpf_init_jump_deg,
+            "wide_ar_lpf_max_du_raw_deg": self._wide_ar_lpf_max_du_raw_deg,
+            "wide_ar_lpf_max_du_filt_deg": self._wide_ar_lpf_max_du_filt_deg,
             "retire_count": self._retire_count,
             "yield_count": self._yield_count,
             "preempt_count": self._preempt_count,
