@@ -150,10 +150,12 @@ class LateralRecoveryConfig:
     stage2_defer_quiet_s: float = 0.100     # Sustained |fy_lpf| < 15 N required for deferred Stage-2a snapshot
     stage2_defer_timeout_s: float = 1.500   # Max wait before forced Stage-2a snapshot / stability check
 
-    # --- G3-P2-D4 Priority-2: Opposite-Side Wide-Stance Initialization & Post-Push Settling ---
+    # --- G3-P2-D4/D5b Priority-2: Opposite-Side Wide-Stance Initialization & Post-Push Settling ---
     wide_launch_dy_thresh_m: float = 0.34   # Physical stance width threshold classifying wide-stance launch
-    wide_sw1_hp_offset_deg: float = -6.0    # Fix A: smooth SWING_1 forward hip-pitch placement (wide launch only)
+    wide_sw1_hp_offset_deg: float = -7.5    # Fix A (D5b): smooth SWING_1 forward hip-pitch placement (wide launch only)
     wide_sw1_hp_ramp_s: float = 0.47        # Fix A: normalized SWING_1 phase (s_p) for cosine ramp-in
+    wide_g3l_enter_roll_deg: float = 1.75   # D5b: G3-L4 entry roll threshold on wide-stance launch only (narrow=1.0 deg)
+    wide_g3l_pre_roll_deg: float = 2.20     # D5b: G3-L4 pre-seating pause ceiling on wide launch only (< emg 2.5 deg)
     land2_post_push_dy_guard_m: float = 0.54  # Fix B2: post-push LAND_2 stance-width splits guard threshold
     land2_post_push_dy_span_m: float = 0.06   # Fix B2: smooth abduction clamp span above dy_guard
     land2_post_push_out_hr_cap: float = 0.14  # Fix B2: max outward hip-roll magnitude at full guard engagement
@@ -1413,11 +1415,17 @@ class LateralPushRecovery:
             l_lost = (l_mask == "NONE")
             r_lost = (r_mask == "NONE")
 
+            g3l_enter_roll_deg = (
+                self.cfg.wide_g3l_enter_roll_deg if self._launched_from_wide else self.cfg.g3l_enter_roll_deg
+            )
+            g3l_pre_roll_deg = (
+                self.cfg.wide_g3l_pre_roll_deg if self._launched_from_wide else self.cfg.g3l_pre_roll_deg
+            )
             enter_ok = (
                 ctrl.step_state == "IDLE"
                 and fz_l >= self.cfg.g3l_enter_fz_N
                 and fz_r >= self.cfg.g3l_enter_fz_N
-                and abs(roll_abs) <= math.radians(self.cfg.g3l_enter_roll_deg)
+                and abs(roll_abs) <= math.radians(g3l_enter_roll_deg)
                 and abs(rvel) <= self.cfg.g3l_enter_rvel_rps
                 and abs(com_vy) <= self.cfg.g3l_enter_vy_mps
             )
@@ -1425,7 +1433,7 @@ class LateralPushRecovery:
                 ctrl.step_state == "IDLE"
                 and fz_l >= self.cfg.g3l_enter_fz_N
                 and fz_r >= self.cfg.g3l_enter_fz_N
-                and abs(roll_abs) <= math.radians(self.cfg.g3l_pre_roll_deg)
+                and abs(roll_abs) <= math.radians(g3l_pre_roll_deg)
                 and abs(rvel) <= self.cfg.g3l_pre_rvel_rps
                 and abs(com_vy) <= self.cfg.g3l_pre_vy_mps
             )
