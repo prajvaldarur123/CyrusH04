@@ -175,6 +175,47 @@ class LateralRecoveryConfig:
     oblique_sw2_kvx_fwd: float = 0.45         # SWING_2 forward (+X) sagittal velocity gain (rad/(m/s))
     oblique_sw2_kvx_bwd: float = 0.70         # SWING_2 backward (-X) sagittal velocity gain (rad/(m/s))
 
+    # --- G3-P2-E3 (E3D_LOCK): Heavy-Oblique Dual-Gate Observer, Forward Braking, Backward Step-3 & Step-4 ---
+    ob_trig_fy_min_N: float = 65.0            # Dual-gate branch 2 minimum lateral force (N)
+    ob_trig_fxy_min_N: float = 95.0           # Dual-gate branch 2 minimum horizontal force norm (N)
+    ob_trig_dom_ratio: float = 0.85           # Dual-gate branch 2 lateral dominance ratio (|Fy| >= 0.85|Fx|)
+    heavy_oblique_fx_gate_N: float = 55.0     # Heavy-oblique activation deadband (>55 N; 0 ticks on 0/15/30 deg)
+    heavy_fwd_ramp_N: float = 16.0            # Forward LAND_2 bilateral braking blend span (55 -> 71 N)
+    heavy_bwd_trail_k_sup: float = 0.55       # Problem-A TRANSFER_2/SWING_2 trailing support knee target (rad)
+    heavy_bwd_k_sup_ramp_s: float = 0.25      # Problem-A LAND_2 cosine ramp duration back to trail_k_sup (s)
+    heavy_g2_u_max_rad: float = 0.12          # Heavy-oblique POST_HO_SETTLE G2 limit (forward & non-Step-3)
+    heavy_s3_g2_u_max_rad: float = 0.16       # Heavy-oblique POST_HO_SETTLE G2 limit strictly when _e3_s3_done
+    heavy_g3l_enter_roll_deg: float = 1.75    # Heavy-oblique POST_HO_SETTLE G3-L4 entry roll threshold (deg)
+    heavy_g3l_pre_roll_deg: float = 2.20      # Heavy-oblique POST_HO_SETTLE G3-L4 pre-seating ceiling (deg)
+    e3_s3_t_seq_min_s: float = 0.35           # Backward Step-3 minimum LAND_2 elapsed time (s)
+    e3_s3_fz_out_min_N: float = 150.0         # Backward Step-3 minimum outward support foot load (N)
+    e3_s3_cp_rear_th_m: float = 0.055         # Backward Step-3 minimum CP deficit behind rear foot (m)
+    e3_s3_vx_max_mps: float = -0.10           # Backward Step-3 maximum CoM sagittal velocity (m/s)
+    e3_s3_vy_max_mps: float = 0.25            # Backward Step-3 maximum |CoM lateral velocity| (m/s)
+    e3_s3_T_sw_s: float = 0.26                # Backward Step-3 swing duration (s)
+    e3_s3_k_pk_med: float = 1.45              # Backward Step-3 peak knee flexion (medium step, w_long=0)
+    e3_s3_k_pk_long: float = 1.48             # Backward Step-3 peak knee flexion (long step, w_long=1)
+    e3_s3_k_td: float = 0.38                  # Backward Step-3 touchdown knee flexion (rad)
+    e3_s3_kz_clr: float = 25.0                # Backward Step-3 closed-loop foot-clearance knee gain (rad/m)
+    e3_s3_kz_max: float = 0.45                # Backward Step-3 closed-loop foot-clearance knee cap (rad)
+    e3_s3_kz_ref_m: float = 0.054             # Backward Step-3 closed-loop foot-clearance target Z (m)
+    e3_s3_blend_s: float = 0.18               # Post-Step-3 cosine exit blend into LAND_2 (s)
+    e3_post_s3_sust_cap_rad: float = 0.50     # Post-Step-3 _out_sustained_loss outward hip-roll cap (medium step)
+    e3_s4_s3_short_min_m: float = 0.04        # Physics gate: arm Step-4 only if tx3 - cp3 > 0.04 m
+    e3_s4_post_min_s: float = 0.18            # Minimum elapsed time after Step-3 exit before Step-4 (s)
+    e3_s4_fz_tr_min_N: float = 150.0          # Step-4 minimum trailing support foot load (N)
+    e3_s4_cp_th_m: float = 0.10               # Step-4 minimum CP deficit behind rear foot (m)
+    e3_s4_vx_max_mps: float = -0.32           # Step-4 maximum CoM sagittal velocity (m/s)
+    e3_s4_T_sw_s: float = 0.22                # Step-4 swing duration (s)
+    e3_s4_k_pk: float = 1.15                  # Step-4 peak knee flexion (rad)
+    e3_s4_k_td: float = 0.35                  # Step-4 touchdown knee flexion (rad)
+    e3_s4_margin_m: float = 0.04              # Step-4 capture-point placement margin (m)
+    e3_s4_dx_cap_m: float = 0.26              # Step-4 longitudinal stagger cap behind trailing foot (m)
+    e3_s4_ohr_fixed_rad: float = 0.52         # Sagittal-only Step-4 outward hip-roll hold magnitude (rad)
+    e3_s4_blend_s: float = 0.18               # Post-Step-4 cosine exit blend into LAND_2 (s)
+    e3_s4_ho_post_min_s: float = 0.16         # Post-Step-4 minimum post-exit settle before handoff (s)
+    e3_s4_ho_vx_max_mps: float = 0.10         # Post-Step-4 maximum |com_vx| permitted for handoff (m/s)
+
 
 def _rhp_smooth_td(s: float) -> float:
     """Frozen M11-SmoothTD reference hip pitch trajectory for Step-1 swing."""
@@ -277,12 +318,18 @@ class LateralForceObserver:
 
         fy_mag = abs(self.fy_lpf)
         fx_mag = abs(self.fx_lpf)
+        fxy_mag = math.hypot(fx_mag, fy_mag)
         cand_dir = 1 if self.fy_lpf > 0.0 else (-1 if self.fy_lpf < 0.0 else 0)
 
-        lat_dominant = fy_mag >= self.cfg.lat_dominance_ratio * fx_mag
+        base_ok = (fy_mag >= self.cfg.start_force_thresh_N) and (fy_mag >= self.cfg.lat_dominance_ratio * fx_mag)
+        ob_ok = (
+            (fy_mag >= self.cfg.ob_trig_fy_min_N)
+            and (fxy_mag >= self.cfg.ob_trig_fxy_min_N)
+            and (fy_mag >= self.cfg.ob_trig_dom_ratio * fx_mag)
+        )
         vel_confirmed = (cand_dir * com_vel_y) >= self.cfg.detect_vy_confirm_mps
 
-        if cand_dir != 0 and fy_mag >= self.cfg.start_force_thresh_N and lat_dominant and vel_confirmed:
+        if cand_dir != 0 and (base_ok or ob_ok) and vel_confirmed:
             if cand_dir == self._detect_dir:
                 self._detect_streak_s += dt
             else:
@@ -441,6 +488,7 @@ class LateralPushRecovery:
         self._fx_pre_N: float = 0.0
         self._fx_pre_latched: bool = False
         self._oblique_active_ticks: int = 0
+        self._reset_e3_state()
         self._t_onset: float = 0.0
         self._t_detect: float = 0.0
         self._phase: str = "PRE"
@@ -758,6 +806,38 @@ class LateralPushRecovery:
         self._tick_in_stage4 = False
         self._tick_trail_out_z_mm = float("nan")
         self._retire_streak_s = 0.0
+        # Ensure heavy-oblique Step-3 G2 headroom flag does not persist past cleanup/retirement
+        self._e3_s3_done = False
+
+    def _reset_e3_state(self):
+        """Resets G3-P2-E3 heavy-oblique Step-3/Step-4 runtime and telemetry state."""
+        self._e3_s3_active: bool = False
+        self._e3_s3_t: float = 0.0
+        self._e3_s3_done: bool = False
+        self._e3_q0: Optional[np.ndarray] = None
+        self._e3_out_hr0: float = 0.0
+        self._e3_req_travel: float = 0.0
+        self._e3_u_exit: Optional[Tuple[float, float, float, float, float]] = None
+        self._e3_post_t: float = 0.0
+        self._e3_s3_t_start: Optional[float] = None
+        self._e3_s3_t_end: Optional[float] = None
+        self._e3_s3_td_tx: Optional[float] = None
+        self._e3_s3_td_cpx: Optional[float] = None
+        self._e3_s3_s3_exit: Optional[float] = None
+        self._e3_s4_active: bool = False
+        self._e3_s4_t: float = 0.0
+        self._e3_s4_done: bool = False
+        self._e3_s4_q0: Optional[np.ndarray] = None
+        self._e3_s4_tr_hr0: float = 0.0
+        self._e3_s4_u_exit: Optional[Tuple[float, float, float, float, float]] = None
+        self._e3_s4_post_t: float = 0.0
+        self._e3_s4_t_start: Optional[float] = None
+        self._e3_s4_t_end: Optional[float] = None
+        self._e3_s4_td_ox: Optional[float] = None
+        self._e3_s4_td_cpx: Optional[float] = None
+        self._e3_act_ticks: int = 0
+        self._e3_s3_ticks: int = 0
+        self._e3_s4_ticks: int = 0
 
     def _reset_wide_stance_ankle_lpf(self):
         """Clears the INACTIVE(WIDE) ankle-roll feedback LPF so re-entry initializes bumplessly."""
@@ -1038,6 +1118,7 @@ class LateralPushRecovery:
         self._fx_pre_N = 0.0
         self._fx_pre_latched = False
         self._oblique_active_ticks = 0
+        self._reset_e3_state()
         self.mode = "RECOVERY"
         self.step_dir = int(step_dir)
         self.out_side = "right" if self.step_dir < 0 else "left"
@@ -1400,6 +1481,16 @@ class LateralPushRecovery:
         fz_r = float(st["fz_right"])
 
         # Stage 2b: G2_R1_PARA pelvis-roll integral trim (naturally odd/symmetric in roll)
+        heavy_ob_post = (
+            self._fx_pre_latched
+            and (not self._parity_active)
+            and abs(self._fx_pre_N) > self.cfg.heavy_oblique_fx_gate_N
+        )
+        g2_u_max_eff = (
+            (self.cfg.heavy_s3_g2_u_max_rad if self._e3_s3_done else self.cfg.heavy_g2_u_max_rad)
+            if heavy_ob_post
+            else self.cfg.g2_u_max_rad
+        )
         is_settled = (
             ctrl.step_state == "IDLE"
             and fz_l >= self.cfg.g2_fz_min_N
@@ -1416,10 +1507,10 @@ class LateralPushRecovery:
         if dt > 0.0:
             if self._g2_settle_s >= self.cfg.g2_settle_s - 1e-9:
                 u_i = self._g2_u * math.exp(-dt / self.cfg.g2_tau_leak_s)
-                at_hi = u_i >= self.cfg.g2_u_max_rad - 1e-9 and roll_abs > 0.0
-                at_lo = u_i <= -self.cfg.g2_u_max_rad + 1e-9 and roll_abs < 0.0
+                at_hi = u_i >= g2_u_max_eff - 1e-9 and roll_abs > 0.0
+                at_lo = u_i <= -g2_u_max_eff + 1e-9 and roll_abs < 0.0
                 if not (at_hi or at_lo):
-                    u_i = float(np.clip(u_i + self.cfg.g2_ki * roll_abs * dt, -self.cfg.g2_u_max_rad, self.cfg.g2_u_max_rad))
+                    u_i = float(np.clip(u_i + self.cfg.g2_ki * roll_abs * dt, -g2_u_max_eff, g2_u_max_eff))
                 self._g2_u = u_i
             else:
                 self._g2_u *= math.exp(-dt / max(2.0, self.cfg.g2_tau_leak_s))
@@ -1439,12 +1530,16 @@ class LateralPushRecovery:
             l_lost = (l_mask == "NONE")
             r_lost = (r_mask == "NONE")
 
-            g3l_enter_roll_deg = (
-                self.cfg.wide_g3l_enter_roll_deg if self._launched_from_wide else self.cfg.g3l_enter_roll_deg
-            )
-            g3l_pre_roll_deg = (
-                self.cfg.wide_g3l_pre_roll_deg if self._launched_from_wide else self.cfg.g3l_pre_roll_deg
-            )
+            if heavy_ob_post:
+                g3l_enter_roll_deg = self.cfg.heavy_g3l_enter_roll_deg
+                g3l_pre_roll_deg = self.cfg.heavy_g3l_pre_roll_deg
+            else:
+                g3l_enter_roll_deg = (
+                    self.cfg.wide_g3l_enter_roll_deg if self._launched_from_wide else self.cfg.g3l_enter_roll_deg
+                )
+                g3l_pre_roll_deg = (
+                    self.cfg.wide_g3l_pre_roll_deg if self._launched_from_wide else self.cfg.g3l_pre_roll_deg
+                )
             enter_ok = (
                 ctrl.step_state == "IDLE"
                 and fz_l >= self.cfg.g3l_enter_fz_N
@@ -1966,7 +2061,11 @@ class LateralPushRecovery:
 
                 wt_tr = fz_trail / max(fz_trail + fz_out, 50.0)
                 x_tgt = wt_tr * tr_sx + (1.0 - wt_tr) * out_sx - 0.01
-                y_tgt_raw = (out_sy - s * yoff) if self._seq == "M30_BASE" else ((wt_tr * tr_sy + (1.0 - wt_tr) * out_sy) - s * 0.05)
+                y_tgt_raw = (
+                    0.5 * (tr_sy + out_sy)
+                    if self._e3_s4_done
+                    else ((out_sy - s * yoff) if self._seq == "M30_BASE" else ((wt_tr * tr_sy + (1.0 - wt_tr) * out_sy) - s * 0.05))
+                )
 
                 if self._t_step2_contact is not None and self.cfg.y_tgt_lpf_tau_s > 0.0:
                     if self._y_tgt_filt is None:
@@ -2058,6 +2157,25 @@ class LateralPushRecovery:
                 trail_hr_sup = -s * self.cfg.trail_hr_sup_mag
                 out_hr_step2_sw = s * self.cfg.out_hr_step2_sw_mag
 
+                # G3-P2-E3 (E3D_LOCK) Problem-A knee modulation strictly on heavy backward oblique (fx_pre < -55 N)
+                heavy_bwd = (
+                    self._fx_pre_latched
+                    and (not self._parity_active)
+                    and (self._fx_pre_N < -self.cfg.heavy_oblique_fx_gate_N)
+                )
+                eff_trail_k_sup = float(self.cfg.trail_k_sup)
+                if heavy_bwd:
+                    if self._seq in ("TRANSFER_2", "SWING_2"):
+                        eff_trail_k_sup = float(self.cfg.heavy_bwd_trail_k_sup)
+                    elif self._seq == "LAND_2":
+                        t_l2_pre = max(0.0, self._t_seq - dt)
+                        a_ksup = 0.5 * (
+                            1.0 - math.cos(math.pi * min(1.0, t_l2_pre / max(self.cfg.heavy_bwd_k_sup_ramp_s, 1e-6)))
+                        )
+                        eff_trail_k_sup = float(
+                            (1.0 - a_ksup) * self.cfg.heavy_bwd_trail_k_sup + a_ksup * self.cfg.trail_k_sup
+                        )
+
                 if self._seq == "TRAIL_PLACE":
                     s_tr = min(1.0, (self._t_seq + dt) / self.cfg.T_trail_sw_s)
                     a_tr = 0.5 * (1.0 - math.cos(math.pi * s_tr))
@@ -2081,7 +2199,7 @@ class LateralPushRecovery:
                 elif self._seq == "TRANSFER_2":
                     s_xf = min(1.0, self._t_seq / max(self.cfg.t_xfer_min_s, dt))
                     a_xf = 0.5 * (1.0 - math.cos(math.pi * s_xf))
-                    tr_kc = float((1.0 - a_xf) * self._trail_k_x0 + a_xf * self.cfg.trail_k_sup)
+                    tr_kc = float((1.0 - a_xf) * self._trail_k_x0 + a_xf * eff_trail_k_sup)
                     u[tr_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
                     u[tr_hr] = float(np.clip((1.0 - a_xf) * self._trail_hr_x0 + a_xf * (trail_hr_sup + 0.9 * roll_rad + 0.14 * roll_vel), tr_hr_lo, tr_hr_hi))
                     u[tr_k] = tr_kc
@@ -2099,9 +2217,9 @@ class LateralPushRecovery:
                     # Trailing leg holds single support
                     u[tr_hy] = float(np.clip(-0.35 * yaw_rad - 0.08 * yaw_vel, -0.55, 0.55))
                     u[tr_hr] = float(np.clip(trail_hr_sup + 1.4 * roll_rad + 0.18 * roll_vel, tr_hr_lo, tr_hr_hi))
-                    u[tr_k] = float(self.cfg.trail_k_sup)
-                    u[tr_hp] = float(np.clip(-0.52 * self.cfg.trail_k_sup + 1.6 * (com_x - tr_sx) + 0.40 * com_vx + 0.8 * pitch_rad + 0.12 * pitch_vel, -1.30, 0.75))
-                    u[tr_ap] = float(np.clip(-0.50 * self.cfg.trail_k_sup + 2.0 * (com_x - tr_sx) + 0.45 * com_vx + 0.6 * pitch_rad, -0.75, 0.75))
+                    u[tr_k] = eff_trail_k_sup
+                    u[tr_hp] = float(np.clip(-0.52 * eff_trail_k_sup + 1.6 * (com_x - tr_sx) + 0.40 * com_vx + 0.8 * pitch_rad + 0.12 * pitch_vel, -1.30, 0.75))
+                    u[tr_ap] = float(np.clip(-0.50 * eff_trail_k_sup + 2.0 * (com_x - tr_sx) + 0.45 * com_vx + 0.6 * pitch_rad, -0.75, 0.75))
                     u[tr_ar] = float(np.clip(-s * 0.18 + 0.35 * roll_rad + 0.25 * push_y, -0.38, 0.38))
 
                     # Outward leg swings via Approach 2 adaptive reach
@@ -2164,7 +2282,7 @@ class LateralPushRecovery:
                     # Trailing leg
                     u[tr_hy] = float(np.clip(-0.3 * yaw_rad - 0.05 * yaw_vel, -0.55, 0.55))
                     u[tr_hr] = float(np.clip(trail_hr_sup + 0.15 * push_y + 1.0 * roll_rad + 0.14 * roll_vel, tr_hr_lo, tr_hr_hi))
-                    tr_k2 = float(np.clip(self.cfg.trail_k_sup + 0.25 * push_out, 0.20, 1.45))
+                    tr_k2 = float(np.clip(eff_trail_k_sup + 0.25 * push_out, 0.20, 1.45))
                     u[tr_k] = tr_k2
                     u[tr_hp] = float(np.clip(-0.52 * tr_k2 + sag_hp * 0.5 + 0.5 * pitch_rad, -1.30, 0.75))
                     u[tr_ap] = float(np.clip(-0.48 * tr_k2 + sag_ap * 0.4, -0.75, 0.75))
@@ -2229,6 +2347,22 @@ class LateralPushRecovery:
                         u[out_hp] = float(np.clip(-0.50 * ok2_c + push_x, -1.30, 0.75))
                         u[out_ap] = float(np.clip(-0.50 * ok2_c + 2.2 * (com_x - x_tgt) + 0.45 * com_vx + 0.6 * pitch_rad + 0.10 * pitch_vel, -0.75, 0.75))
                         u[out_ar] = float(np.clip(out_ar_b + 0.45 * roll_rad + 0.35 * push_y, -0.39, 0.39))
+
+                    # G3-P2-E3 (E3D_LOCK): suppress handoff during Step-3/Step-4 and post-Step-4 sagittal braking
+                    heavy_ob_land2 = (
+                        self._fx_pre_latched
+                        and (not self._parity_active)
+                        and abs(self._fx_pre_N) > self.cfg.heavy_oblique_fx_gate_N
+                    )
+                    if self._t_ho is None and heavy_ob_land2:
+                        e3_busy = self._e3_s3_active or self._e3_s4_active
+                        e3_post_s4_wait = self._e3_s4_done and (
+                            self._e3_s4_post_t < self.cfg.e3_s4_ho_post_min_s
+                            or abs(com_vx) > self.cfg.e3_s4_ho_vx_max_mps
+                        )
+                        if e3_busy or e3_post_s4_wait:
+                            self._ready_streak_s = 0.0
+                            self._ready_qleg_win.clear()
 
                     # Handoff readiness gate (50 ms sustained)
                     if self._t_ho is None and latch_elig:
@@ -2320,6 +2454,274 @@ class LateralPushRecovery:
                                 if (-s) * u[tr_hr] > max_t:
                                     u[tr_hr] = float(-s * max_t)
 
+                    # G3-P2-E3 (E3D_LOCK): Heavy-oblique LAND_2 forward braking, backward Step-3, and sagittal-only Step-4
+                    if heavy_ob_land2:
+                        fx_pre = float(self._fx_pre_N)
+                        fx_gate = float(self.cfg.heavy_oblique_fx_gate_N)
+                        if fx_pre > fx_gate:
+                            # Forward heavy oblique (+X): bilateral LAND_2 sagittal braking
+                            w_fwd = float(np.clip((fx_pre - fx_gate) / max(self.cfg.heavy_fwd_ramp_N, 1e-6), 0.0, 1.0))
+                            self._e3_act_ticks += 1
+                            wt_tr_e3 = fz_trail / max(fz_trail + fz_out, 50.0)
+                            x_mid_e3 = 0.5 * (tr_sx + out_sx)
+                            x_tgt_e3 = 0.5 * (wt_tr_e3 * tr_sx + (1.0 - wt_tr_e3) * out_sx) + 0.5 * x_mid_e3
+                            ap_add = float(
+                                np.clip(2.0 * (com_x - x_tgt_e3) + 0.55 * com_vx + 0.5 * pitch_rad + 0.08 * pitch_vel, -0.35, 0.35)
+                            )
+                            tr_ap_new = float(
+                                np.clip(
+                                    -0.48 * u[tr_k] + 3.2 * (com_x - x_tgt_e3) + 0.85 * com_vx + 0.8 * pitch_rad + 0.12 * pitch_vel,
+                                    -0.75,
+                                    0.75,
+                                )
+                            )
+                            out_ap_new = float(np.clip(u[out_ap] + 0.6 * ap_add, -0.75, 0.75))
+                            hp_tr_add = float(
+                                np.clip(1.8 * (com_x - x_tgt_e3) + 0.40 * com_vx + 0.8 * pitch_rad + 0.12 * pitch_vel, -0.45, 0.45)
+                            )
+                            tr_hp_new = float(np.clip(-0.52 * u[tr_k] + hp_tr_add, -1.30, 0.75))
+                            wp_ai = self.act_map["waist_pitch_act"]
+                            wp_new = float(
+                                np.clip(-1.6 * pitch_rad - 0.18 * pitch_vel - 1.5 * (com_x - x_tgt_e3) - 0.35 * com_vx, -0.40, 0.40)
+                            )
+                            u[tr_ap] = (1.0 - w_fwd) * u[tr_ap] + w_fwd * tr_ap_new
+                            u[out_ap] = (1.0 - w_fwd) * u[out_ap] + w_fwd * out_ap_new
+                            u[tr_hp] = (1.0 - w_fwd) * u[tr_hp] + w_fwd * tr_hp_new
+                            u[wp_ai] = (1.0 - w_fwd) * u[wp_ai] + w_fwd * wp_new
+                        else:
+                            # Backward heavy oblique (-X): trailing-foot Step-3 + physics-gated sagittal-only Step-4
+                            tr_sole_id = self.l_sole_id if self.trail_side == "left" else self.r_sole_id
+                            tr_sz = float(data.site_xpos[tr_sole_id, 2])
+                            w0_e3 = math.sqrt(self.gravity / max(float(st["com"][2]), 0.20))
+                            cp_x_e3 = com_x + com_vx / w0_e3
+                            rear_x = min(out_sx, tr_sx)
+                            cp_behind_rear = rear_x - cp_x_e3
+
+                            # 1. Step-3 trigger (trailing-foot sagittal catch)
+                            if (
+                                (not self._e3_s3_active)
+                                and (not self._e3_s3_done)
+                                and self._t_ho is None
+                                and self._t_seq >= self.cfg.e3_s3_t_seq_min_s
+                                and fz_out >= self.cfg.e3_s3_fz_out_min_N
+                                and (tr_sx >= out_sx - 0.02)
+                                and (cp_behind_rear > self.cfg.e3_s3_cp_rear_th_m)
+                                and (com_vx < self.cfg.e3_s3_vx_max_mps)
+                                and abs(com_vy) < self.cfg.e3_s3_vy_max_mps
+                            ):
+                                self._e3_s3_active = True
+                                self._e3_s3_t = 0.0
+                                self._e3_q0 = np.array([float(data.qpos[qa]) for qa in tr_q], dtype=np.float64)
+                                self._e3_out_hr0 = float(data.qpos[out_q[1]])
+                                self._e3_req_travel = max(0.0, tr_sx - cp_x_e3)
+                                self._e3_s3_t_start = float(data.time)
+
+                            if self._e3_s3_active:
+                                self._e3_act_ticks += 1
+                                self._e3_s3_ticks += 1
+                                self._e3_s3_t += dt
+                                T_sw = float(self.cfg.e3_s3_T_sw_s)
+                                s3 = min(1.0, self._e3_s3_t / T_sw)
+                                t_rem = max(0.0, T_sw - self._e3_s3_t)
+                                w_long = float(np.clip((self._e3_req_travel - 0.24) / 0.05, 0.0, 1.0))
+
+                                k_td = float(self.cfg.e3_s3_k_td)
+                                k_pk = (1.0 - w_long) * self.cfg.e3_s3_k_pk_med + w_long * self.cfg.e3_s3_k_pk_long
+                                k_up_end = (1.0 - w_long) * 0.32 + w_long * 0.30
+                                k_hold = (1.0 - w_long) * 0.32 + w_long * 0.34
+                                if s3 < k_up_end:
+                                    ak = 0.5 * (1.0 - math.cos(math.pi * (s3 / k_up_end)))
+                                    k_tgt = (1.0 - ak) * self._e3_q0[3] + ak * k_pk
+                                elif s3 < k_hold:
+                                    k_tgt = k_pk
+                                else:
+                                    ad = 0.5 * (1.0 - math.cos(math.pi * ((s3 - k_hold) / max(1.0 - k_hold, 1e-6))))
+                                    k_tgt = (1.0 - ad) * k_pk + ad * k_td
+
+                                if self.cfg.e3_s3_kz_clr > 0.0 and w_long > 0.0 and 0.15 <= s3 <= 0.86:
+                                    wz = (s3 - 0.15) / 0.10 if s3 < 0.25 else (1.0 if s3 <= 0.72 else (0.86 - s3) / 0.14)
+                                    k_tgt += w_long * wz * float(
+                                        np.clip(self.cfg.e3_s3_kz_clr * max(0.0, self.cfg.e3_s3_kz_ref_m - tr_sz), 0.0, self.cfg.e3_s3_kz_max)
+                                    )
+                                k_tgt = float(np.clip(k_tgt, 0.20, 1.90))
+
+                                pred_gain = (1.0 - w_long) * 0.30 + w_long * 0.32
+                                com_x_td = com_x + pred_gain * com_vx * t_rem
+                                cp_x_td = com_x_td + com_vx / w0_e3
+                                margin = (1.0 - w_long) * 0.06 + w_long * 0.05
+                                x_des = cp_x_td - margin
+                                dx_des = float(np.clip(x_des - com_x_td, -0.45, -0.05))
+                                l_eff = 2.0 * 0.37 * math.cos(0.5 * k_td)
+                                hp_ik = -pitch_rad - 0.5 * k_td - math.asin(float(np.clip(dx_des / l_eff, -0.82, 0.82)))
+                                hp_end = float(np.clip(hp_ik, -0.95, 0.65 + 0.05 * w_long))
+
+                                s_hp = float(np.clip((s3 - 0.10) / 0.90, 0.0, 1.0))
+                                a_hp = 0.5 * (1.0 - math.cos(math.pi * s_hp))
+                                hp_cmd = (1.0 - a_hp) * self._e3_q0[2] + a_hp * hp_end
+                                k_fx = (1.0 - w_long) * 1.0 + w_long * 1.5
+                                if s3 >= 0.25:
+                                    w_fx = min(1.0, (s3 - 0.25) / 0.35)
+                                    hp_cmd += w_fx * float(np.clip(k_fx * (tr_sx - x_des), -0.25, 0.35 + 0.07 * w_long))
+
+                                u[tr_k] = k_tgt
+                                u[tr_hp] = float(np.clip(hp_cmd, -1.30, 0.72 + 0.03 * w_long))
+                                u[tr_ap] = ap_flat_tr
+                                u[tr_ar] = ar_flat_tr
+                                hr_tgt = -s * 0.22
+                                a_hr = 0.5 * (1.0 - math.cos(math.pi * s3))
+                                u[tr_hr] = float(np.clip((1.0 - a_hr) * self._e3_q0[1] + a_hr * hr_tgt, -0.55, 0.55))
+
+                                roll_ref = -s * ((1.0 - w_long) * 0.12)
+                                roll_err = roll_rad - roll_ref
+                                k_ohr = (1.0 - w_long) * 2.2 + w_long * 1.8
+                                k_ohrd = (1.0 - w_long) * 0.24 + w_long * 0.22
+                                ohr_bias = self._e3_out_hr0 - s * ((1.0 - w_long) * 0.08 + w_long * 0.04)
+                                u[out_hr] = float(np.clip(ohr_bias - k_ohr * roll_err - k_ohrd * roll_vel, out_hr_lo, out_hr_hi))
+                                oar_b = -s * (0.05 * w_long)
+                                k_oard = (1.0 - w_long) * 0.14 + w_long * 0.12
+                                u[out_ar] = float(np.clip(oar_b + 0.8 * roll_err + k_oard * roll_vel - 0.12 * com_vy, -0.38, 0.38))
+                                u[out_ap] = float(
+                                    np.clip(-0.50 * u[out_k] + 2.5 * (com_x - out_sx) + 0.55 * com_vx + 0.6 * pitch_rad + 0.10 * pitch_vel, -0.75, 0.75)
+                                )
+
+                                if (s3 >= 0.75 and fz_trail >= 60.0) or s3 >= 1.0 - 1e-9:
+                                    self._e3_s3_active = False
+                                    self._e3_s3_done = True
+                                    self._e3_s3_t_end = float(data.time)
+                                    self._e3_s3_td_tx = tr_sx
+                                    self._e3_s3_td_cpx = cp_x_e3
+                                    self._e3_s3_s3_exit = s3
+                                    self._e3_post_t = 0.0
+                                    self._e3_u_exit = (
+                                        float(data.qpos[tr_q[2]]),
+                                        float(data.qpos[tr_q[3]]),
+                                        float(data.qpos[tr_q[4]]),
+                                        float(data.qpos[tr_q[1]]),
+                                        float(data.qpos[out_q[1]]),
+                                    )
+                            else:
+                                # 2. Physics-gated Sagittal-Only Step-4 (armed only if Step-3 landed >40 mm short of cpX)
+                                s4_armed = (
+                                    self._e3_s3_done
+                                    and (not self._e3_s4_active)
+                                    and (not self._e3_s4_done)
+                                    and (self._e3_s3_td_tx is not None)
+                                    and (self._e3_s3_td_cpx is not None)
+                                    and ((self._e3_s3_td_tx - self._e3_s3_td_cpx) > self.cfg.e3_s4_s3_short_min_m)
+                                )
+                                if (
+                                    s4_armed
+                                    and self._t_ho is None
+                                    and self._e3_post_t >= self.cfg.e3_s4_post_min_s
+                                    and fz_trail >= self.cfg.e3_s4_fz_tr_min_N
+                                    and cp_behind_rear > self.cfg.e3_s4_cp_th_m
+                                    and com_vx < self.cfg.e3_s4_vx_max_mps
+                                ):
+                                    self._e3_s4_active = True
+                                    self._e3_s4_t = 0.0
+                                    self._e3_s4_q0 = np.array([float(data.qpos[qa]) for qa in out_q], dtype=np.float64)
+                                    self._e3_s4_tr_hr0 = float(data.qpos[tr_q[1]])
+                                    self._e3_s4_t_start = float(data.time)
+
+                                if self._e3_s4_active:
+                                    self._e3_act_ticks += 1
+                                    self._e3_s4_ticks += 1
+                                    self._e3_s4_t += dt
+                                    T_sw4 = float(self.cfg.e3_s4_T_sw_s)
+                                    s4 = min(1.0, self._e3_s4_t / T_sw4)
+                                    t_rem4 = max(0.0, T_sw4 - self._e3_s4_t)
+                                    k_td4 = float(self.cfg.e3_s4_k_td)
+                                    k_pk4 = float(self.cfg.e3_s4_k_pk)
+                                    if s4 < 0.35:
+                                        ak4 = 0.5 * (1.0 - math.cos(math.pi * (s4 / 0.35)))
+                                        k_tgt4 = (1.0 - ak4) * self._e3_s4_q0[3] + ak4 * k_pk4
+                                    else:
+                                        ad4 = 0.5 * (1.0 - math.cos(math.pi * ((s4 - 0.35) / 0.65)))
+                                        k_tgt4 = (1.0 - ad4) * k_pk4 + ad4 * k_td4
+                                    k_tgt4 = float(np.clip(k_tgt4, 0.18, 1.65))
+
+                                    com_x_td4 = com_x + 0.25 * com_vx * t_rem4
+                                    cp_x_td4 = com_x_td4 + com_vx / w0_e3
+                                    x_des4 = max(cp_x_td4 - self.cfg.e3_s4_margin_m, tr_sx - self.cfg.e3_s4_dx_cap_m)
+                                    dx_des4 = float(np.clip(x_des4 - com_x_td4, -0.35, -0.02))
+                                    l_eff4 = 2.0 * 0.37 * math.cos(0.5 * k_td4)
+                                    hp_ik4 = -pitch_rad - 0.5 * k_td4 - math.asin(float(np.clip(dx_des4 / l_eff4, -0.78, 0.78)))
+                                    hp_end4 = float(np.clip(hp_ik4, -0.95, 0.55))
+
+                                    s_hp4 = float(np.clip((s4 - 0.08) / 0.92, 0.0, 1.0))
+                                    a_hp4 = 0.5 * (1.0 - math.cos(math.pi * s_hp4))
+                                    hp_cmd4 = (1.0 - a_hp4) * self._e3_s4_q0[2] + a_hp4 * hp_end4
+                                    if s4 >= 0.25:
+                                        w_fx4 = min(1.0, (s4 - 0.25) / 0.35)
+                                        hp_cmd4 += w_fx4 * float(np.clip(1.2 * (out_sx - x_des4), -0.25, 0.30))
+
+                                    u[out_k] = k_tgt4
+                                    u[out_hp] = float(np.clip(hp_cmd4, -1.30, 0.65))
+                                    u[out_ap] = ap_flat_out
+                                    u[out_ar] = ar_flat_out
+                                    u[out_hr] = float(np.clip(s * self.cfg.e3_s4_ohr_fixed_rad, out_hr_lo, out_hr_hi))
+
+                                    y_tgt_s4 = float(self._y_tgt_filt) if self._y_tgt_filt is not None else com_y
+                                    push_y_s4 = float(np.clip(-4.0 * (com_y - y_tgt_s4) - 0.8 * com_vy - 0.8 * self._int_y, -1.5, 1.5))
+                                    u[tr_hr] = float(np.clip(trail_hr_sup + 0.15 * push_y_s4 + 1.0 * roll_rad + 0.14 * roll_vel, tr_hr_lo, tr_hr_hi))
+                                    u[tr_ar] = float(np.clip(-s * 0.10 + 0.25 * roll_rad + 0.20 * push_y_s4, -0.38, 0.38))
+                                    u[tr_ap] = float(
+                                        np.clip(-0.48 * u[tr_k] + 2.2 * (com_x - tr_sx) + 0.55 * com_vx + 0.6 * pitch_rad + 0.10 * pitch_vel, -0.75, 0.75)
+                                    )
+
+                                    if (s4 >= 0.72 and fz_out >= 60.0) or s4 >= 1.0 - 1e-9:
+                                        self._e3_s4_active = False
+                                        self._e3_s4_done = True
+                                        self._e3_s4_t_end = float(data.time)
+                                        self._e3_s4_td_ox = out_sx
+                                        self._e3_s4_td_cpx = cp_x_e3
+                                        self._e3_s4_post_t = 0.0
+                                        self._e3_s4_u_exit = (
+                                            float(data.qpos[out_q[2]]),
+                                            float(data.qpos[out_q[3]]),
+                                            float(data.qpos[out_q[4]]),
+                                            float(data.qpos[out_q[1]]),
+                                            float(data.qpos[tr_q[1]]),
+                                        )
+                                else:
+                                    # 3. Smooth post-Step-4 or post-Step-3 cosine exit blend back into LAND_2
+                                    if self._e3_s4_done and self._e3_s4_u_exit is not None:
+                                        blend4 = float(self.cfg.e3_s4_blend_s)
+                                        if self._e3_s4_post_t < blend4:
+                                            self._e3_act_ticks += 1
+                                            self._e3_s4_post_t += dt
+                                            w_b4 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, self._e3_s4_post_t / max(blend4, 1e-6))))
+                                            hp0, k0, ap0, hr0, thr0 = self._e3_s4_u_exit
+                                            u[out_hp] = (1.0 - w_b4) * hp0 + w_b4 * u[out_hp]
+                                            u[out_k] = (1.0 - w_b4) * k0 + w_b4 * u[out_k]
+                                            u[out_ap] = (1.0 - w_b4) * ap0 + w_b4 * u[out_ap]
+                                            u[out_hr] = (1.0 - w_b4) * hr0 + w_b4 * u[out_hr]
+                                            u[tr_hr] = (1.0 - w_b4) * thr0 + w_b4 * u[tr_hr]
+                                    elif self._e3_s3_done and self._e3_u_exit is not None:
+                                        blend3 = float(self.cfg.e3_s3_blend_s)
+                                        self._e3_post_t += dt
+                                        if self._e3_post_t <= blend3 + 1e-9:
+                                            self._e3_act_ticks += 1
+                                            w_b3 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, self._e3_post_t / max(blend3, 1e-6))))
+                                            hp0, k0, ap0, hr0, ohr0 = self._e3_u_exit
+                                            u[tr_hp] = (1.0 - w_b3) * hp0 + w_b3 * u[tr_hp]
+                                            u[tr_k] = (1.0 - w_b3) * k0 + w_b3 * u[tr_k]
+                                            u[tr_ap] = (1.0 - w_b3) * ap0 + w_b3 * u[tr_ap]
+                                            u[tr_hr] = (1.0 - w_b3) * hr0 + w_b3 * u[tr_hr]
+                                            u[out_hr] = (1.0 - w_b3) * ohr0 + w_b3 * u[out_hr]
+
+                                    # 4. Post-Step-3 _out_sustained_loss outward hip-roll cap (medium-step 35-40 deg regime)
+                                    if (
+                                        self._e3_s3_done
+                                        and (not self._e3_s4_done)
+                                        and self._t_ho is None
+                                        and self._out_sustained_loss
+                                        and self._e3_req_travel <= 0.24
+                                    ):
+                                        cap_s3 = float(self.cfg.e3_post_s3_sust_cap_rad)
+                                        if s * u[out_hr] > cap_s3:
+                                            u[out_hr] = float(s * cap_s3)
+
         # Smooth command slew when preempting out of HANDOFF_BLEND (no blend restart, zero jump)
         if self._preempt_slew_u0 is not None:
             self._preempt_slew_elapsed += max(0.0, dt)
@@ -2347,6 +2749,9 @@ class LateralPushRecovery:
             "fx_pre_N": float(self._fx_pre_N),
             "fx_pre_latched": bool(self._fx_pre_latched),
             "oblique_active_ticks": int(self._oblique_active_ticks),
+            "e3_act_ticks": int(self._e3_act_ticks),
+            "e3_s3_ticks": int(self._e3_s3_ticks),
+            "e3_s4_ticks": int(self._e3_s4_ticks),
             "t_onset_est": float(self._t_onset),
             "t_detect": float(self._t_detect),
             "t_ho": self._t_ho,
