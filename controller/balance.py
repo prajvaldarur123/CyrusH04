@@ -4,8 +4,10 @@ import mujoco
 
 try:
     from cyrus.controller.lateral_recovery import LateralPushRecovery, LateralRecoveryConfig
+    from cyrus.controller.sagittal_recovery import SagittalPushRecovery, SagittalRecoveryConfig
 except ModuleNotFoundError:
     from controller.lateral_recovery import LateralPushRecovery, LateralRecoveryConfig
+    from controller.sagittal_recovery import SagittalPushRecovery, SagittalRecoveryConfig
 
 
 class CyrusBalanceController:
@@ -30,11 +32,15 @@ class CyrusBalanceController:
         max_diag_history: int = 10000,
         enable_lateral_recovery: bool = True,
         lateral_recovery_cfg: LateralRecoveryConfig = None,
+        enable_sagittal_recovery: bool = True,
+        sagittal_recovery_cfg: SagittalRecoveryConfig = None,
     ):
         self.model = model
         self._max_diag_history = int(max_diag_history)
         self.enable_lateral_recovery = bool(enable_lateral_recovery)
         self._lateral_recovery_cfg = lateral_recovery_cfg
+        self.enable_sagittal_recovery = bool(enable_sagittal_recovery)
+        self._sagittal_recovery_cfg = sagittal_recovery_cfg
 
         # Cache body, geom, and site IDs
         self.pelvis_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
@@ -172,6 +178,11 @@ class CyrusBalanceController:
             if has_full_legs
             else None
         )
+        self.sagittal_recovery = (
+            SagittalPushRecovery(model, cfg=self._sagittal_recovery_cfg)
+            if has_full_legs
+            else None
+        )
 
     def reset(self):
         """Resets dynamic filters and stepping state to initial standing equilibrium."""
@@ -201,6 +212,8 @@ class CyrusBalanceController:
         self._prev_balance_mode = self.active_strategy
         if self.lateral_recovery is not None:
             self.lateral_recovery.reset()
+        if self.sagittal_recovery is not None:
+            self.sagittal_recovery.reset()
 
     def clear_diagnostics(self):
         """Clears logged controller diagnostic and transition buffers."""
@@ -617,10 +630,14 @@ class CyrusBalanceController:
 
         st = self.update_state(data, dt=dt)
         lat_rec = self.lateral_recovery if (self.enable_lateral_recovery and self.lateral_recovery is not None) else None
-        if lat_rec is not None:
+        sag_rec = self.sagittal_recovery if (self.enable_sagittal_recovery and self.sagittal_recovery is not None) else None
+        sag_override_pre = bool(sag_rec is not None and sag_rec.in_recovery_override)
+        if lat_rec is not None and not sag_override_pre:
             lat_rec.observe_and_maybe_trigger(data, st, dt, self.step_state, ctrl=self)
             lat_rec.apply_swing_debounce(st, dt, self.step_state, self.fz_support_exit)
             lat_rec.pre_control_update(self, data, st, dt)
+        if sag_rec is not None:
+            sag_rec.observe_and_maybe_trigger(data, st, dt, self.step_state, ctrl=self, lat_rec=lat_rec)
         com = st["com"]
         com_vel = st["com_vel"]
         support_valid = st["support_valid"]
@@ -667,10 +684,13 @@ class CyrusBalanceController:
             alpha_cop = min(1.0, dt / (dt + 0.016))
             self._cop_filt = (1.0 - alpha_cop) * self._cop_filt + alpha_cop * st["cop"]
 
+        safe_x_max_sag = 0.0
+        cand_cop_x_sag = 0.0
         if support_valid:
             safe_poly = self._shrink_convex_polygon(st["control_polygon"], self.cop_safe_margin_x, self.cop_safe_margin_y)
             if len(safe_poly) < 3:
                 safe_poly = np.array([self._polygon_centroid(st["control_polygon"])], dtype=np.float64)
+            safe_x_max_sag = float(np.max(safe_poly[:, 0]))
 
             # Leaky anti-windup integrator (deadband avoids charging on nominal <3mm bias)
             if self.step_state == "IDLE" and st["cop_valid"]:
@@ -701,6 +721,7 @@ class CyrusBalanceController:
             delta_cop_x = self.cp_gain_x * cp_offset[0] + self.com_gain_x * com_err[0] + self.com_int_gain_x * self._com_err_int[0]
             delta_cop_y = self.cp_gain_y * cp_offset[1] + self.com_gain_y * com_err[1] + self.com_int_gain_y * self._com_err_int[1]
             cand_cop = np.array([support_center[0] + delta_cop_x, support_center[1] + delta_cop_y], dtype=np.float64)
+            cand_cop_x_sag = float(cand_cop[0])
             cop_des = self._clamp_point_to_polygon(safe_poly, cand_cop, fallback=support_center)
             cop_err = cop_des - self._cop_filt
             beta_trim = min(0.32, dt / (dt + 0.050))
@@ -724,10 +745,11 @@ class CyrusBalanceController:
         self._last_cop_des = cop_des.copy()
 
         lat_override = bool(lat_rec is not None and lat_rec.in_recovery_override)
+        sag_override = bool(sag_rec is not None and sag_rec.in_recovery_override)
         if self.step_state == "IDLE":
             # Stepping triggers only when Capture Point materially exits real foot support
             # and at least one hysteresis-confirmed supporting foot is grounded.
-            if (not lat_override) and support_valid and (st["mos_sagittal"] < -0.045 or st["mos_coronal"] < -0.045 or abs(pelvis_pitch_abs) > 0.35 or abs(pelvis_roll_abs) > 0.35):
+            if (not lat_override) and (not sag_override) and support_valid and (st["mos_sagittal"] < -0.045 or st["mos_coronal"] < -0.045 or abs(pelvis_pitch_abs) > 0.35 or abs(pelvis_roll_abs) > 0.35):
                 supporting = st["supporting_feet"]
                 if len(supporting) == 1:
                     # Single support: protect grounded stance foot; only the unloaded foot may swing
@@ -893,10 +915,17 @@ class CyrusBalanceController:
                     targets[self.act_map[act_name]] += offset
 
         # Direction-agnostic lateral push recovery, post-handoff settling, and INACTIVE(WIDE) M48 brief-loss CoP continuity
-        # (strictly skipped in INACTIVE(NARROW) for bit-identical non-regression)
+        # (strictly skipped in INACTIVE(NARROW) for bit-identical non-regression).
+        # Single-owner coordinator mutex: sagittal_recovery runs only when lateral_recovery is inactive in NARROW stance.
         if lat_rec is not None and (not lat_rec.is_inactive or lat_rec.stance_state == "WIDE"):
             targets = lat_rec.post_control_shape(
                 self, data, st, targets, dt, pelvis_roll, roll_vel, gesture_offsets=gesture_offsets
+            )
+        elif sag_rec is not None and sag_rec.needs_post_shape:
+            targets = sag_rec.post_control_shape(
+                self, data, st, targets, dt,
+                pelvis_pitch, pitch_vel, pelvis_roll, roll_vel,
+                cop_des, support_center, cop_fb, support_valid, safe_x_max_sag, cand_cop_x_sag,
             )
 
         # Clamp all commands within physical actuator limits
@@ -926,6 +955,7 @@ class CyrusBalanceController:
             "pitch_vel": pitch_vel,
             "lateral_recovery_mode": lat_rec.mode if lat_rec is not None else "DISABLED",
             "lateral_recovery_stance": lat_rec.stance_state if lat_rec is not None else "DISABLED",
+            "sagittal_recovery_mode": sag_rec.mode if sag_rec is not None else "DISABLED",
         }
         self._last_diag = diag
         self.diag_history.append(diag)
