@@ -222,6 +222,11 @@ class LateralRecoveryConfig:
     a1_pre_abort_blend_s: float = 0.300       # Cosine blend duration back to balance on PRE early calm exit (s)
     a1_skip_sw2_inward_vy_min_mps: float = -0.05  # Minimum inward (-s*com_vy) velocity to skip Step-2 after TRAIL_PLACE (m/s)
     a1_short_g2_u_max_rad: float = 0.12       # G2 roll-trim cap for qualifying narrow-launch short-push recovery (rad)
+    # G3-P2-A2c: High-force (>122.5 N) narrow-launch early shifted two-step cadence
+    a2_hf_fy_t_lo_s: float = 0.06             # Grounded PRE lateral force averaging window start (s)
+    a2_hf_fy_t_hi_s: float = 0.15             # Grounded PRE lateral force averaging window end (s)
+    a2_hf_fy_thresh_N: float = 122.5          # High-force threshold on avg(s*fy_lpf) (inactive on <=122 N)
+    a2_hf_t_shift_s: float = 0.250            # Advance t_trig (0.40->0.15s) & t_trail_start (0.74->0.49s) when active
 
 
 def _rhp_smooth_td(s: float) -> float:
@@ -820,6 +825,11 @@ class LateralPushRecovery:
         self._a1_pre_abort_t = 0.0
         self._a1_short_skip = False
         self._a1_obs_end_before_sw2 = False
+        # Ensure high-force early-cadence latch does not persist past cleanup/retirement
+        self._a2_fy_pre_sum = 0.0
+        self._a2_fy_pre_cnt = 0
+        self._a2_fy_pre_N = 0.0
+        self._a2_hf_active = False
 
     def _reset_e3_state(self):
         """Resets G3-P2-E3 heavy-oblique Step-3/Step-4 runtime and telemetry state."""
@@ -855,6 +865,11 @@ class LateralPushRecovery:
         self._a1_pre_abort_t: float = 0.0
         self._a1_short_skip: bool = False
         self._a1_obs_end_before_sw2: bool = False
+        # G3-P2-A2c: High-force narrow-launch early-cadence state
+        self._a2_fy_pre_sum: float = 0.0
+        self._a2_fy_pre_cnt: int = 0
+        self._a2_fy_pre_N: float = 0.0
+        self._a2_hf_active: bool = False
 
     def _reset_wide_stance_ankle_lpf(self):
         """Clears the INACTIVE(WIDE) ankle-roll feedback LPF so re-entry initializes bumplessly."""
@@ -1964,6 +1979,20 @@ class LateralPushRecovery:
             u[tr_hr] = float(np.clip(+s * 0.15 + 0.65 * roll_rad + 0.08 * roll_vel, -0.55, 0.55))
             u[out_hr] = float(np.clip(+s * 0.15 + 0.65 * roll_rad + 0.08 * roll_vel, -0.55, 0.55))
 
+        # G3-P2-A2c: High-force (>122.5 N) narrow-launch grounded PRE force latch
+        if self._phase == "PRE" and (not self._parity_active) and (not self._launched_from_wide):
+            if self.cfg.a2_hf_fy_t_lo_s - 1e-9 <= t_el <= self.cfg.a2_hf_fy_t_hi_s + 1e-9:
+                self._a2_fy_pre_sum += s * float(self.observer.fy_lpf)
+                self._a2_fy_pre_cnt += 1
+                self._a2_fy_pre_N = self._a2_fy_pre_sum / float(self._a2_fy_pre_cnt)
+            if (
+                (not self._a2_hf_active)
+                and t_el >= self.cfg.a2_hf_fy_t_hi_s - 1e-9
+                and self._a2_fy_pre_cnt > 0
+                and self._a2_fy_pre_N > self.cfg.a2_hf_fy_thresh_N
+            ):
+                self._a2_hf_active = True
+
         # G3-P2-A1b: Narrow-launch PRE early calm exit (0-step) when short push ends calmly
         if self._phase == "PRE" and (not self._parity_active) and (not self._launched_from_wide):
             if (
@@ -2012,7 +2041,8 @@ class LateralPushRecovery:
         ):
             self._a1_obs_end_before_sw2 = True
 
-        if self._phase == "PRE" and t_el >= t_trig - 1e-9:
+        t_trig_eff = (t_trig - self.cfg.a2_hf_t_shift_s) if self._a2_hf_active else t_trig
+        if self._phase == "PRE" and t_el >= t_trig_eff - 1e-9:
             self._phase, self._t_ph = "TRANSFER_1", 0.0
             self._trail_k_t0 = float(data.qpos[tr_q[3]])
             self._out_k_t0 = float(data.qpos[out_q[3]])
@@ -2155,7 +2185,12 @@ class LateralPushRecovery:
                 push_x = float(np.clip(1.6 * pitch_rad + 0.25 * pitch_vel + 2.5 * (com_x - x_tgt) + 0.65 * com_vx, -0.7, +0.7))
 
                 # Stage transitions: M30_BASE -> TRAIL_PLACE -> TRANSFER_2 -> SWING_2 -> LAND_2
-                if self._seq == "M30_BASE" and t_el + dt >= self.cfg.t_trail_start_s - 1e-9:
+                t_trail_eff = (
+                    self.cfg.t_trail_start_s - self.cfg.a2_hf_t_shift_s
+                    if self._a2_hf_active
+                    else self.cfg.t_trail_start_s
+                )
+                if self._seq == "M30_BASE" and t_el + dt >= t_trail_eff - 1e-9:
                     self._seq, self._t_seq = "TRAIL_PLACE", 0.0
                     self._q_trail_t0 = np.array([data.qpos[qa] for qa in tr_q], dtype=np.float64)
                 elif self._seq == "TRAIL_PLACE":
@@ -2836,6 +2871,8 @@ class LateralPushRecovery:
             "a1_pre_abort": bool(self._a1_pre_abort),
             "a1_short_skip": bool(self._a1_short_skip),
             "a1_obs_end_before_sw2": bool(self._a1_obs_end_before_sw2),
+            "a2_fy_pre_N": float(self._a2_fy_pre_N),
+            "a2_hf_active": bool(self._a2_hf_active),
             "t_onset_est": float(self._t_onset),
             "t_detect": float(self._t_detect),
             "t_ho": self._t_ho,
