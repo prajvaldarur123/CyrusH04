@@ -104,10 +104,45 @@ class SagittalRecoveryConfig:
     close_clear: float = 0.064
     t_handoff: float = 0.30
 
+    # Independent backward (-X) escalation & stepping parameters (G3-P3-C2)
+    bwd_fx_sus_thresh: float = 89.2
+    bwd_fx_sus_persist_s: float = 0.18
+    bwd_mos_dyn_fast: float = 0.008
+    bwd_mos_dyn_slow: float = -0.004
+    bwd_t_ws: float = 0.075
+    bwd_t_sw: float = 0.320
+    bwd_sw_clear: float = 0.090
+    bwd_sw_ank_ex: float = 0.00
+    bwd_step_len_min: float = 0.33
+    bwd_step_len_max: float = 0.44
+    bwd_step_len_cp_pad: float = 0.27
+    bwd_step_len_fx_gain: float = 0.0015
+    bwd_dx_sw_min: float = -0.38
+    bwd_z_crouch_sw: float = 0.055
+    bwd_z_crouch_land: float = 0.052
+    bwd_waist_fwd_sw: float = 0.15
+    bwd_waist_fwd_land: float = 0.14
+    bwd_brace_fwd_max: float = 0.052
+    bwd_t_shift: float = 0.56
+    bwd_t_close: float = 0.36
+    bwd_close_clear: float = 0.064
+    bwd_close_lead: float = 0.045        # C2 A/B locked symmetric optimum (resolves -100N 0.50s @ 1.0ms with 4.4mm margin & preserves -320/-340N)
+    bwd_close_lead_fwd: float = 0.072
+    bwd_t_handoff: float = 0.30
+
 
 class SagittalPushRecovery:
-    """Modular sagittal balance enhancement (B1) + 7-phase forward (+X) stepping recovery (B3)."""
+    """Modular sagittal balance enhancement (B1) + independent forward (+X, B3) & backward (-X, C2) stepping recovery."""
 
+    BWD_OVERRIDE_MODES = (
+        "BWD_WEIGHT_SHIFT",
+        "BWD_SWING",
+        "BWD_LAND_SPLIT",
+        "BWD_SHIFT_TO_REAR",
+        "BWD_CLOSE_SWING",
+        "BWD_CLOSE_SETTLE",
+        "BWD_HANDOFF_BLEND",
+    )
     ACTIVE_MODES = (
         "WEIGHT_SHIFT",
         "SWING_FWD",
@@ -116,6 +151,13 @@ class SagittalPushRecovery:
         "CLOSE_SWING",
         "CLOSE_SETTLE",
         "HANDOFF_BLEND",
+        "BWD_WEIGHT_SHIFT",
+        "BWD_SWING",
+        "BWD_LAND_SPLIT",
+        "BWD_SHIFT_TO_REAR",
+        "BWD_CLOSE_SWING",
+        "BWD_CLOSE_SETTLE",
+        "BWD_HANDOFF_BLEND",
         "POST_HO_SETTLE",
     )
     OVERRIDE_MODES = (
@@ -126,6 +168,13 @@ class SagittalPushRecovery:
         "CLOSE_SWING",
         "CLOSE_SETTLE",
         "HANDOFF_BLEND",
+        "BWD_WEIGHT_SHIFT",
+        "BWD_SWING",
+        "BWD_LAND_SPLIT",
+        "BWD_SHIFT_TO_REAR",
+        "BWD_CLOSE_SWING",
+        "BWD_CLOSE_SETTLE",
+        "BWD_HANDOFF_BLEND",
     )
 
     def __init__(self, model: mujoco.MjModel, cfg: SagittalRecoveryConfig = None):
@@ -193,6 +242,14 @@ class SagittalPushRecovery:
         self._shift_y_start = 0.0
         self._close_touched = False
         self._fwd_touched = False
+
+        # Independent backward (-X) stepping state (G3-P3-C2)
+        self._bwd_sus_t = 0.0
+        self._bwd_step_len_des = 0.34
+        self._bwd_touched = False
+        self._bwd_push_ended_t = 0.0
+        self._bwd_land_calm_t = 0.0
+        self.bwd_step_count = 0
 
     @property
     def is_inactive(self) -> bool:
@@ -283,14 +340,17 @@ class SagittalPushRecovery:
                 self._hip_ang_cmd = 0.0
                 self._waist_ang_cmd = 0.0
                 self._sustained_push_t = 0.0
+                self._bwd_sus_t = 0.0
                 return
             # Yield immediately to lateral_recovery during POST_HO_SETTLE with 0 ms ownership conflict
             if self.mode == "POST_HO_SETTLE":
                 self.mode = "INACTIVE"
                 self._sag_armed = False
+                self._bwd_sus_t = 0.0
                 return
 
         if self.mode != "INACTIVE":
+            self._bwd_sus_t = 0.0
             return
 
         # Physical narrow-stance guard: never arm sagittal stabilization or stepping from a wide lateral stance
@@ -301,6 +361,7 @@ class SagittalPushRecovery:
             self._hip_ang_cmd = 0.0
             self._waist_ang_cmd = 0.0
             self._sustained_push_t = 0.0
+            self._bwd_sus_t = 0.0
             return
 
         # --- 1. B1 Sagittal-Activity Gate (bit-exact 0-tick isolation on quiet / lateral / oblique) ---
@@ -328,6 +389,7 @@ class SagittalPushRecovery:
 
         if not self._sag_armed:
             self._sustained_push_t = 0.0
+            self._bwd_sus_t = 0.0
             return
 
         # --- 2. Forward (+X) Stepping Escalation Gate ---
@@ -365,6 +427,52 @@ class SagittalPushRecovery:
 
         if trig_sus or trig_imp:
             self._enter_forward_recovery(ctrl, data, st)
+            return
+
+        # --- 3. Independent Backward (-X) Stepping Escalation Gate (G3-P3-C2) ---
+        # Strictly -X only; never executes if forward triggered, unarmed, or lateral owns.
+        x_heel = float(sb[0]) if sb is not None else (float(st["support_center"][0]) - 0.145)
+        mos_bwd = cp_x - x_heel
+        fx_neg = -self.fx_lpf
+        fx_bwd_dom = fx_neg >= 1.5 * max(abs(self.fy_lpf), 1.0)
+        vx_bwd_dom = (-vx) >= 1.5 * max(abs(vy), 0.01)
+
+        if fx_neg > float(self.cfg.bwd_fx_sus_thresh) and fx_bwd_dom and vx < -0.025:
+            self._bwd_sus_t += dt
+        else:
+            self._bwd_sus_t = max(0.0, self._bwd_sus_t - 2.0 * dt)
+
+        trig_bwd_sus = self._bwd_sus_t >= float(self.cfg.bwd_fx_sus_persist_s) and mos_bwd < 0.135
+        trig_bwd_dyn = (
+            (mos_bwd < float(self.cfg.bwd_mos_dyn_fast) and vx < -0.28 and vx_bwd_dom)
+            or (mos_bwd < float(self.cfg.bwd_mos_dyn_slow) and vx < -0.08 and vx_bwd_dom)
+        )
+        if trig_bwd_sus or trig_bwd_dyn:
+            self._enter_backward_recovery(ctrl, data, st)
+
+    def _enter_backward_recovery(self, ctrl, data: mujoco.MjData, st: dict):
+        _, _, _, fz_r, fz_l = ctrl._measure_ground_wrench(data, float(data.xpos[self.pelvis_id, 1]))
+        if fz_l < fz_r - 60.0:
+            self.swing_leg = "left"
+            self.stance_leg = "right"
+        else:
+            self.swing_leg = "right"
+            self.stance_leg = "left"
+
+        self.mode = "BWD_WEIGHT_SHIFT"
+        self.phase_t = 0.0
+        self.total_t = 0.0
+        self.bwd_step_count = 0
+        self._bwd_touched = False
+        self._bwd_push_ended_t = 0.0
+        self._bwd_land_calm_t = 0.0
+        self._bwd_sus_t = 0.0
+        self._hip_ang_cmd = 0.0
+        self._waist_ang_cmd = 0.0
+        self._q_start = self._capture_joint_snapshot(ctrl, data)
+        if ctrl is not None:
+            ctrl._com_err_int[:] = 0.0
+            ctrl._cop_trim[:] = 0.0
 
     def _enter_forward_recovery(self, ctrl, data: mujoco.MjData, st: dict):
         if st["fz_left"] < st["fz_right"] - 15.0:
@@ -507,6 +615,13 @@ class SagittalPushRecovery:
                     cop_des, support_center, cop_fb, support_valid, safe_x_max, cand_cop_x,
                 )
             return targets
+
+        if self.mode in self.BWD_OVERRIDE_MODES:
+            return self._post_control_shape_backward(
+                ctrl, data, st, targets, dt,
+                pelvis_pitch, pitch_vel, pelvis_roll, roll_vel,
+                cop_des, support_center, cop_fb, support_valid, safe_x_max, cand_cop_x,
+            )
 
         self.phase_t += dt
         self.total_t += dt
@@ -1023,3 +1138,532 @@ class SagittalPushRecovery:
 
         self._u_last = u.copy()
         return u.astype(np.float32)
+
+    # =========================================================================
+    # INDEPENDENT BACKWARD (-X) 7-PHASE STEPPING CONTROLLER (G3-P3-C2)
+    # =========================================================================
+    def _apply_bwd_ds_coronal(
+        self, ctrl, data, targets, u, sw, st_leg, s_sw, s_st, fz_sw, fz_st, y_sw, y_st, cp_y, y_mid, pelvis_roll, roll_vel
+    ):
+        """Double-support coronal inheritance + single-support cantilever & world-Y foot clearance protection."""
+        w_ds = float(np.clip(min(fz_sw, fz_st) / 100.0, 0.0, 1.0))
+        bal_sw_hr = float(targets[ctrl.act_map[f"{sw}_hip_roll_act"]])
+        bal_st_hr = float(targets[ctrl.act_map[f"{st_leg}_hip_roll_act"]])
+        bal_sw_ar = float(targets[ctrl.act_map[f"{sw}_ankle_roll_act"]])
+        bal_st_ar = float(targets[ctrl.act_map[f"{st_leg}_ankle_roll_act"]])
+        hr_ss = float(np.clip(2.4 * pelvis_roll + 0.30 * roll_vel, -0.30, 0.30))
+        ar_ss = float(np.clip(-2.0 * (cp_y - y_mid) + 1.0 * pelvis_roll + 0.18 * roll_vel, -0.30, 0.30))
+        y_pel = float(data.xpos[self.pelvis_id, 1])
+        if fz_sw >= fz_st:
+            hr_unloaded = float(np.clip(((y_sw + s_st * 0.220) - (y_pel + s_st * 0.110)) / 0.70 - pelvis_roll, -0.24, 0.24))
+            u[ctrl.act_map[f"{sw}_hip_roll_act"]] = w_ds * bal_sw_hr + (1.0 - w_ds) * (s_sw * 0.07 + hr_ss)
+            u[ctrl.act_map[f"{st_leg}_hip_roll_act"]] = w_ds * bal_st_hr + (1.0 - w_ds) * hr_unloaded
+        else:
+            hr_unloaded = float(np.clip(((y_st + s_sw * 0.220) - (y_pel + s_sw * 0.110)) / 0.70 - pelvis_roll, -0.24, 0.24))
+            u[ctrl.act_map[f"{sw}_hip_roll_act"]] = w_ds * bal_sw_hr + (1.0 - w_ds) * hr_unloaded
+            u[ctrl.act_map[f"{st_leg}_hip_roll_act"]] = w_ds * bal_st_hr + (1.0 - w_ds) * (s_st * 0.07 + hr_ss)
+        u[ctrl.act_map[f"{sw}_ankle_roll_act"]] = w_ds * bal_sw_ar + (1.0 - w_ds) * ar_ss
+        u[ctrl.act_map[f"{st_leg}_ankle_roll_act"]] = w_ds * bal_st_ar + (1.0 - w_ds) * ar_ss
+        u[ctrl.act_map["waist_roll_act"]] = float(targets[ctrl.act_map["waist_roll_act"]])
+        u[ctrl.act_map["right_shoulder_roll_act"]] = float(targets[ctrl.act_map["right_shoulder_roll_act"]])
+        u[ctrl.act_map["left_shoulder_roll_act"]] = float(targets[ctrl.act_map["left_shoulder_roll_act"]])
+
+    def _post_control_shape_backward(
+        self,
+        ctrl,
+        data: mujoco.MjData,
+        st: dict,
+        targets: np.ndarray,
+        dt: float,
+        pelvis_pitch: float,
+        pitch_vel: float,
+        pelvis_roll: float,
+        roll_vel: float,
+        cop_des: np.ndarray,
+        support_center: np.ndarray,
+        cop_fb: np.ndarray,
+        support_valid: bool,
+        safe_x_max: float,
+        cand_cop_x: float,
+    ) -> np.ndarray:
+        self._sag_active_ticks += 1
+        self.phase_t += dt
+        self.total_t += dt
+        cfg = self.cfg
+        u = targets.copy()
+
+        com = st["com"]
+        vx = float(st["com_vel"][0])
+        vy = float(st["com_vel"][1])
+        cp_x = float(st["capture_point"][0])
+        cp_y = float(st["capture_point"][1])
+        _, _, _, fz_r, fz_l = ctrl._measure_ground_wrench(data, float(data.xpos[self.pelvis_id, 1]))
+
+        sw = self.swing_leg
+        st_leg = self.stance_leg
+        fz_sw = fz_r if sw == "right" else fz_l
+        fz_st = fz_l if sw == "right" else fz_r
+        s_st = +1.0 if st_leg == "left" else -1.0
+        s_sw = -s_st
+
+        x_r = float(data.site_xpos[self.r_sole_id, 0])
+        y_r = float(data.site_xpos[self.r_sole_id, 1])
+        x_l = float(data.site_xpos[self.l_sole_id, 0])
+        y_l = float(data.site_xpos[self.l_sole_id, 1])
+        x_sw, y_sw = (x_r, y_r) if sw == "right" else (x_l, y_l)
+        x_st, y_st = (x_l, y_l) if sw == "right" else (x_r, y_r)
+
+        for nm, val in ctrl.nominal_pose.items():
+            if any(k in nm for k in ("shoulder", "elbow", "wrist", "neck", "head", "hip_yaw", "waist_yaw")):
+                if nm in ctrl.act_map:
+                    u[ctrl.act_map[nm]] = float(val)
+        u[ctrl.act_map["waist_roll_act"]] = float(np.clip(-1.6 * pelvis_roll - 0.22 * roll_vel, -0.35, 0.35))
+        u[ctrl.act_map["waist_pitch_act"]] = float(np.clip(-1.3 * pelvis_pitch - 0.20 * pitch_vel, -0.35, 0.45))
+
+        # PHASE 1: BWD_WEIGHT_SHIFT — Unload swing foot onto front stance leg
+        if self.mode == "BWD_WEIGHT_SHIFT":
+            t_ws = float(cfg.bwd_t_ws)
+            s = self._smooth_step(self.phase_t / t_ws)
+            y_tgt = s_st * 0.060 * s
+            cp_err_y = cp_y - y_tgt
+            ar_cmd = float(np.clip(-2.4 * cp_err_y + 1.0 * pelvis_roll + 0.16 * roll_vel, -0.28, 0.28))
+
+            x_hip = float(data.xpos[self.pelvis_id, 0])
+            z_drop_st = self.z_stand_drop - 0.025 * s
+            dx_st = float(np.clip((x_st - 0.020) - x_hip, -0.10, 0.22))
+            st_hp, st_kn, st_ap = _solve_leg_ik_2link(dx_st, z_drop_st, pelvis_pitch=pelvis_pitch)
+            st_ap = float(np.clip(st_ap + 0.16 * vx + 1.2 * pelvis_pitch + 0.22 * pitch_vel, -0.60, 0.38))
+
+            sw_hp, sw_kn, sw_ap = _solve_leg_ik_2link(
+                float(np.clip((x_sw - 0.020) - x_hip, -0.18, 0.12)),
+                z_drop_st - 0.032 * s,
+                pelvis_pitch=pelvis_pitch,
+                ankle_extra=0.0,
+            )
+            sw_ap = float(np.clip(sw_ap, -0.66, 0.64))
+
+            u[ctrl.act_map["waist_pitch_act"]] = float(
+                np.clip(float(cfg.bwd_waist_fwd_sw) * s - 1.2 * pelvis_pitch - 0.18 * pitch_vel, -0.32, 0.48)
+            )
+            u[ctrl.act_map[f"{st_leg}_hip_pitch_act"]] = st_hp
+            u[ctrl.act_map[f"{st_leg}_knee_act"]] = st_kn
+            u[ctrl.act_map[f"{st_leg}_ankle_pitch_act"]] = st_ap
+            u[ctrl.act_map[f"{st_leg}_hip_roll_act"]] = float(
+                np.clip(s_st * 0.10 * s + 2.4 * pelvis_roll + 0.30 * roll_vel, -0.34, 0.34)
+            )
+            u[ctrl.act_map[f"{st_leg}_ankle_roll_act"]] = ar_cmd
+
+            w_ss_ws = float(np.clip((120.0 - fz_sw) / 80.0, 0.0, 1.0))
+            hr_ds_ws = float(np.clip(s_st * 0.05 * s - 1.4 * pelvis_roll, -0.24, 0.24))
+            y_pel = float(data.xpos[self.pelvis_id, 1])
+            hr_sw_clr = float(np.clip(((y_st + s_sw * 0.225) - (y_pel + s_sw * 0.110)) / 0.70 - pelvis_roll, -0.26, 0.26))
+            u[ctrl.act_map[f"{sw}_hip_pitch_act"]] = sw_hp
+            u[ctrl.act_map[f"{sw}_knee_act"]] = sw_kn
+            u[ctrl.act_map[f"{sw}_ankle_pitch_act"]] = sw_ap
+            u[ctrl.act_map[f"{sw}_hip_roll_act"]] = hr_ds_ws * (1.0 - w_ss_ws) + hr_sw_clr * w_ss_ws
+            u[ctrl.act_map[f"{sw}_ankle_roll_act"]] = (
+                ar_cmd * (1.0 - w_ss_ws) + float(np.clip(-(hr_sw_clr + pelvis_roll), -0.26, 0.26)) * w_ss_ws
+            )
+
+            if (self.phase_t >= 0.055 and fz_sw < 40.0 and fz_st > 350.0) or self.phase_t >= t_ws:
+                self.mode = "BWD_SWING"
+                self.phase_t = 0.0
+                self.bwd_step_count += 1
+                self._bwd_touched = False
+                self._x_swing_0 = x_sw
+                self._x_stance_0 = x_st
+                cp_behind = x_st - cp_x
+                self._bwd_step_len_des = float(
+                    np.clip(
+                        cp_behind + float(cfg.bwd_step_len_cp_pad) + float(cfg.bwd_step_len_fx_gain) * max(0.0, -self.fx_lpf),
+                        float(cfg.bwd_step_len_min),
+                        float(cfg.bwd_step_len_max),
+                    )
+                )
+
+        # PHASE 2: BWD_SWING — Flat-sole mid-swing knee-fold arch backward catch step
+        elif self.mode == "BWD_SWING":
+            t_sw = float(cfg.bwd_t_sw)
+            s_raw = min(1.0, self.phase_t / t_sw)
+            s_x = math.sin(0.5 * math.pi * s_raw)
+            s = self._smooth_step(s_raw)
+            clr = float(cfg.bwd_sw_clear) * math.sin(math.pi * s_raw)
+
+            if s_raw < 0.60:
+                cp_behind = x_st - cp_x
+                tgt_live = float(
+                    np.clip(
+                        cp_behind + float(cfg.bwd_step_len_cp_pad) + float(cfg.bwd_step_len_fx_gain) * max(0.0, -self.fx_lpf),
+                        float(cfg.bwd_step_len_min),
+                        float(cfg.bwd_step_len_max),
+                    )
+                )
+                self._bwd_step_len_des = 0.78 * self._bwd_step_len_des + 0.22 * tgt_live
+
+            x_hip = float(data.xpos[self.pelvis_id, 0])
+            z_drop_st = self.z_stand_drop - float(cfg.bwd_z_crouch_sw) * (0.35 + 0.65 * s)
+
+            dx_st_hip = float(np.clip((x_st - 0.020) - x_hip, -0.06, 0.32))
+            st_hp, st_kn, st_ap = _solve_leg_ik_2link(dx_st_hip, z_drop_st, pelvis_pitch=pelvis_pitch)
+            st_ap = float(np.clip(st_ap + 0.14 * vx + 1.1 * pelvis_pitch + 0.20 * pitch_vel, -0.62, 0.44))
+
+            y_err_st = cp_y - (y_st - s_st * 0.015)
+            st_ar = float(np.clip(-2.2 * y_err_st + 0.9 * pelvis_roll + 0.16 * roll_vel, -0.32, 0.32))
+            st_hr = float(np.clip(s_st * 0.11 + 3.4 * pelvis_roll + 0.38 * roll_vel, -0.38, 0.38))
+
+            u[ctrl.act_map["waist_pitch_act"]] = float(
+                np.clip(float(cfg.bwd_waist_fwd_sw) - 1.1 * pelvis_pitch - 0.18 * pitch_vel, -0.30, 0.48)
+            )
+            u[ctrl.act_map[f"{st_leg}_hip_pitch_act"]] = st_hp
+            u[ctrl.act_map[f"{st_leg}_knee_act"]] = st_kn
+            u[ctrl.act_map[f"{st_leg}_ankle_pitch_act"]] = st_ap
+            u[ctrl.act_map[f"{st_leg}_hip_roll_act"]] = st_hr
+            u[ctrl.act_map[f"{st_leg}_ankle_roll_act"]] = st_ar
+
+            x_sw_tgt = (1.0 - s_x) * self._x_swing_0 + s_x * (x_st - self._bwd_step_len_des)
+            dx_sw_hip = float(np.clip((x_sw_tgt - 0.020) - x_hip, float(cfg.bwd_dx_sw_min), 0.06))
+            ank_ex = float(cfg.bwd_sw_ank_ex) * math.sin(math.pi * s_raw)
+            sw_hp, sw_kn, sw_ap = _solve_leg_ik_2link(
+                dx_sw_hip, z_drop_st - clr, pelvis_pitch=pelvis_pitch, ankle_extra=ank_ex
+            )
+            # Mid-swing knee-fold arch (tapers by s_raw=0.82) prevents premature knee straightening before hip extends back
+            kn_min_arch = 0.20 + 0.56 * math.sin(math.pi * min(1.0, s_raw / 0.82))
+            if sw_kn < kn_min_arch:
+                sw_kn = kn_min_arch
+                sw_ap = -(pelvis_pitch + sw_hp + sw_kn) + ank_ex
+            if s_raw >= 0.12:
+                sw_hp = max(sw_hp, -0.28)
+                sw_ap = -(pelvis_pitch + sw_hp + sw_kn) + ank_ex
+            sw_hp = float(np.clip(sw_hp, -1.25, 0.72))
+            sw_ap = float(np.clip(sw_ap, -0.68, 0.64))
+
+            y_pel = float(data.xpos[self.pelvis_id, 1])
+            y_sw_nom = y_st + s_sw * 0.220
+            y_catch_ext = s_sw * max(0.0, s_sw * (cp_y - y_sw_nom) + 0.045)
+            y_sw_des = y_sw_nom + float(np.clip(y_catch_ext, -0.06, 0.06))
+            y_sw_tgt = (1.0 - s_x) * y_sw + s_x * y_sw_des
+            sw_hr = float(np.clip((y_sw_tgt - (y_pel + s_sw * 0.110)) / 0.70 - pelvis_roll, -0.26, 0.26))
+            sw_ar = float(np.clip(-(sw_hr + pelvis_roll), -0.26, 0.26))
+
+            u[ctrl.act_map[f"{sw}_hip_pitch_act"]] = sw_hp
+            u[ctrl.act_map[f"{sw}_knee_act"]] = sw_kn
+            u[ctrl.act_map[f"{sw}_ankle_pitch_act"]] = sw_ap
+            u[ctrl.act_map[f"{sw}_hip_roll_act"]] = sw_hr
+            u[ctrl.act_map[f"{sw}_ankle_roll_act"]] = sw_ar
+
+            if s_raw >= 0.80 and fz_sw > 140.0:
+                self._bwd_touched = True
+            if (self._bwd_touched and s_raw >= 0.90) or s_raw >= 1.0:
+                self.mode = "BWD_LAND_SPLIT"
+                self.phase_t = 0.0
+                self._bwd_push_ended_t = 0.0
+                self._bwd_land_calm_t = 0.0
+                ctrl._com_err_int[:] = 0.0
+                ctrl._cop_trim[:] = 0.0
+
+        # PHASE 3: BWD_LAND_SPLIT — Flat-sole rear bracing + forward waist/hip CoM recovery pull
+        elif self.mode == "BWD_LAND_SPLIT":
+            x_rear = min(x_sw, x_st)
+            x_front = max(x_sw, x_st)
+            x_mid = 0.50 * (x_rear + x_front)
+            y_mid = 0.50 * (y_sw + y_st)
+            fx_neg = max(0.0, -self.fx_lpf)
+
+            if fx_neg < 22.0:
+                self._bwd_push_ended_t += dt
+            else:
+                self._bwd_push_ended_t = 0.0
+
+            w_push = float(np.clip((fx_neg - 18.0) / 55.0, 0.0, 1.0))
+            brace_fwd = float(cfg.bwd_brace_fwd_max) * w_push
+            x_tgt = x_mid + brace_fwd
+
+            x_hip = float(data.xpos[self.pelvis_id, 0])
+            x_ref = 0.45 * x_hip + 0.55 * x_tgt
+            z_drop = self.z_stand_drop - float(cfg.bwd_z_crouch_land) * (0.45 + 0.55 * w_push)
+
+            com_err_x = float(com[0]) - x_tgt
+            dz_bwd_push = float(np.clip(-0.10 * min(0.0, com_err_x) + 0.008 * w_push, 0.0, 0.014))
+            dz_lvl = float(np.clip(0.08 * pelvis_roll + 0.012 * roll_vel, -0.018, 0.018))
+            bk_hp, bk_kn, bk_ap = _solve_leg_ik_2link(
+                float(np.clip((x_sw - 0.020) - x_ref, -0.34, 0.25)),
+                z_drop - s_sw * dz_lvl + dz_bwd_push,
+                pelvis_pitch=0.0,
+            )
+            fr_hp, fr_kn, fr_ap = _solve_leg_ik_2link(
+                float(np.clip((x_st - 0.020) - x_ref, -0.25, 0.34)),
+                z_drop - s_st * dz_lvl - 0.50 * dz_bwd_push,
+                pelvis_pitch=0.0,
+            )
+
+            cp_err_x = cp_x - x_tgt
+            ap_ff = -0.045 * w_push
+            ap_corr_bk = float(
+                np.clip(2.0 * cp_err_x + 1.3 * com_err_x + 1.4 * pelvis_pitch + 0.26 * pitch_vel + ap_ff, -0.24, 0.32)
+            )
+            ap_corr_fr = float(
+                np.clip(1.7 * cp_err_x + 1.1 * com_err_x + 1.4 * pelvis_pitch + 0.26 * pitch_vel + ap_ff, -0.22, 0.32)
+            )
+            hp_pull = float(np.clip(0.85 * min(0.0, com_err_x), -0.10, 0.0))
+            hp_corr = float(np.clip(1.6 * pelvis_pitch + 0.25 * pitch_vel + hp_pull, -0.28, 0.25))
+            kn_brace = float(np.clip(-0.28 * max(0.0, -vx) - 0.0009 * fx_neg, -0.18, 0.0))
+            waist_pull = float(np.clip(-1.8 * min(0.0, com_err_x), 0.0, 0.30))
+
+            u[ctrl.act_map["waist_pitch_act"]] = float(
+                np.clip(float(cfg.bwd_waist_fwd_land) * w_push + waist_pull - 1.5 * pelvis_pitch - 0.24 * pitch_vel, -0.32, 0.52)
+            )
+            u[ctrl.act_map[f"{sw}_hip_pitch_act"]] = float(np.clip(bk_hp + hp_corr, -1.25, 0.68))
+            u[ctrl.act_map[f"{sw}_knee_act"]] = max(0.10, bk_kn + kn_brace)
+            u[ctrl.act_map[f"{sw}_ankle_pitch_act"]] = float(np.clip(bk_ap + ap_corr_bk, -0.68, 0.64))
+
+            u[ctrl.act_map[f"{st_leg}_hip_pitch_act"]] = float(np.clip(fr_hp + hp_corr, -1.25, 0.68))
+            u[ctrl.act_map[f"{st_leg}_knee_act"]] = fr_kn
+            u[ctrl.act_map[f"{st_leg}_ankle_pitch_act"]] = float(np.clip(fr_ap + ap_corr_fr, -0.68, 0.64))
+
+            self._apply_bwd_ds_coronal(
+                ctrl, data, targets, u, sw, st_leg, s_sw, s_st, fz_sw, fz_st, y_sw, y_st, cp_y, y_mid, pelvis_roll, roll_vel
+            )
+
+            x_rear_heel = x_rear - 0.130
+            step2_thresh = (x_rear_heel + 0.020) if fx_neg > 25.0 else (x_rear_heel - 0.020)
+            if (
+                self.bwd_step_count < 3
+                and self.phase_t >= 0.16
+                and fz_sw > 240.0
+                and cp_x < step2_thresh
+                and vx < -0.28
+            ):
+                self.swing_leg, self.stance_leg = st_leg, sw
+                self.mode = "BWD_SWING"
+                self.phase_t = 0.0
+                self.bwd_step_count += 1
+                self._bwd_touched = False
+                self._x_swing_0 = x_st
+                self._x_stance_0 = x_sw
+                cp_behind = x_sw - cp_x
+                self._bwd_step_len_des = float(
+                    np.clip(cp_behind + 0.22 + 0.0010 * fx_neg, float(cfg.bwd_step_len_min), float(cfg.bwd_step_len_max))
+                )
+                return u
+
+            both_grounded = fz_sw > 110.0 and fz_st > 110.0
+            calm_split = (
+                self._bwd_push_ended_t >= 0.20
+                and both_grounded
+                and abs(vx) < 0.09
+                and abs(vy) < 0.07
+                and abs(pelvis_roll) < 0.06
+            )
+            if calm_split:
+                self._bwd_land_calm_t += dt
+            else:
+                self._bwd_land_calm_t = max(0.0, self._bwd_land_calm_t - dt)
+
+            if self.phase_t >= 0.35 and (self._bwd_land_calm_t >= 0.12 or (self.phase_t >= 2.2 and both_grounded)):
+                if abs(float(com[0]) - x_st) < abs(float(com[0]) - x_sw) - 0.045:
+                    self.swing_leg, self.stance_leg = self.stance_leg, self.swing_leg
+                self.mode = "BWD_SHIFT_TO_REAR"
+                self.phase_t = 0.0
+                self._shift_x_start = float(com[0])
+                self._shift_y_start = float(com[1])
+
+        # PHASE 4: BWD_SHIFT_TO_REAR — Smooth weight transfer inside anchor sole
+        elif self.mode == "BWD_SHIFT_TO_REAR":
+            t_sh = float(cfg.bwd_t_shift)
+            s = self._smooth_step(self.phase_t / t_sh)
+            x_tgt = (1.0 - s) * self._shift_x_start + s * x_sw
+            y_tgt = (1.0 - s) * self._shift_y_start + s * (y_sw + s_sw * 0.005)
+            x_hip = float(data.xpos[self.pelvis_id, 0])
+            x_ref = 0.35 * x_hip + 0.65 * x_tgt
+
+            z_drop = self.z_stand_drop - 0.052 * (1.0 - 0.40 * s)
+            dz_lvl = float(np.clip(0.06 * pelvis_roll + 0.010 * roll_vel, -0.016, 0.016))
+            anc_hp, anc_kn, anc_ap = _solve_leg_ik_2link(
+                float(np.clip((x_sw - 0.020) - x_ref, -0.26, 0.25)), z_drop - s_sw * dz_lvl, pelvis_pitch=0.0
+            )
+            cl_hp, cl_kn, cl_ap = _solve_leg_ik_2link(
+                float(np.clip((x_st - 0.020) - x_ref, -0.32, 0.34)), z_drop - s_st * dz_lvl, pelvis_pitch=0.0
+            )
+
+            cp_err_x = cp_x - x_tgt
+            com_err_x = float(com[0]) - x_tgt
+            cp_err_y = cp_y - y_tgt
+            com_err_y = float(com[1]) - y_tgt
+            ap_corr = float(np.clip(2.0 * cp_err_x + 1.2 * com_err_x + 1.5 * pelvis_pitch + 0.28 * pitch_vel, -0.30, 0.30))
+            hp_corr = float(np.clip(1.6 * pelvis_pitch + 0.24 * pitch_vel, -0.25, 0.25))
+
+            lat_shift = float(np.clip(2.4 * cp_err_y + 1.8 * com_err_y + 0.25 * vy, -0.24, 0.24))
+            ar_corr = float(np.clip(-lat_shift + 1.2 * pelvis_roll + 0.22 * roll_vel, -0.34, 0.34))
+            w_ss = float(np.clip((120.0 - fz_st) / 90.0, 0.0, 1.0))
+            hr_ds = float(np.clip(+lat_shift - 1.6 * pelvis_roll - 0.24 * roll_vel, -0.32, 0.32))
+            hr_ss = float(np.clip(s_sw * 0.09 + 2.8 * pelvis_roll + 0.32 * roll_vel, -0.34, 0.34))
+            y_pel = float(data.xpos[self.pelvis_id, 1])
+            hr_cl_clear = float(
+                np.clip(((y_sw + s_st * 0.235) - (y_pel + s_st * 0.110)) / 0.70 - pelvis_roll, -0.26, 0.26)
+            )
+            anc_hr = (1.0 - w_ss) * hr_ds + w_ss * hr_ss
+            cl_hr = (1.0 - w_ss) * hr_ds + w_ss * hr_cl_clear
+
+            u[ctrl.act_map["waist_roll_act"]] = float(
+                np.clip(-1.6 * pelvis_roll - 0.22 * roll_vel + 1.4 * com_err_y + 0.22 * vy, -0.36, 0.36)
+            )
+            u[ctrl.act_map[f"{sw}_hip_pitch_act"]] = float(np.clip(anc_hp + hp_corr, -1.25, 0.68))
+            u[ctrl.act_map[f"{sw}_knee_act"]] = anc_kn
+            u[ctrl.act_map[f"{sw}_ankle_pitch_act"]] = float(np.clip(anc_ap + ap_corr, -0.68, 0.66))
+            u[ctrl.act_map[f"{sw}_hip_roll_act"]] = float(np.clip(anc_hr, -0.40, 0.40))
+            u[ctrl.act_map[f"{sw}_ankle_roll_act"]] = float(np.clip(ar_corr, -0.34, 0.34))
+
+            unload_s = max(0.0, s - 0.65) / 0.35 if abs(float(com[1]) - y_sw) < 0.055 else 0.0
+            u[ctrl.act_map[f"{st_leg}_hip_pitch_act"]] = float(np.clip(cl_hp + hp_corr, -1.25, 0.68))
+            u[ctrl.act_map[f"{st_leg}_knee_act"]] = cl_kn + 0.04 * unload_s
+            u[ctrl.act_map[f"{st_leg}_ankle_pitch_act"]] = float(np.clip(cl_ap + 0.5 * ap_corr, -0.68, 0.66))
+            u[ctrl.act_map[f"{st_leg}_hip_roll_act"]] = float(np.clip(cl_hr, -0.40, 0.40))
+            u[ctrl.act_map[f"{st_leg}_ankle_roll_act"]] = float(np.clip(ar_corr, -0.34, 0.34))
+
+            com_in_sole = (
+                abs(float(com[1]) - y_sw) < 0.042
+                and abs(float(com[0]) - x_sw) < 0.070
+                and abs(vy) < 0.14
+            )
+            if (
+                (self.phase_t >= 0.30 and fz_st < 85.0 and com_in_sole)
+                or (self.phase_t >= t_sh + 0.10 and com_in_sole)
+                or self.phase_t >= 1.40
+            ):
+                self.mode = "BWD_CLOSE_SWING"
+                self.phase_t = 0.0
+                self._close_touched = False
+                self._close_x_back_0 = x_st
+                self._close_x_front_0 = x_sw
+
+        # PHASE 5: BWD_CLOSE_SWING — Bring closing foot beside anchor foot (220 mm Y + outward arc)
+        elif self.mode == "BWD_CLOSE_SWING":
+            t_cl = float(cfg.bwd_t_close)
+            s_raw = min(1.0, self.phase_t / t_cl)
+            s = self._smooth_step(s_raw)
+            extra_drop = 0.025 * min(1.0, max(0.0, (self.phase_t - t_cl) / 0.12))
+            clr = float(cfg.bwd_close_clear) * math.sin(math.pi * s_raw) - extra_drop
+
+            x_hip = float(data.xpos[self.pelvis_id, 0])
+            z_drop_anc = self.z_stand_drop - 0.032 * (1.0 - s)
+            x_tgt = x_sw + 0.005 * (1.0 - s)
+            y_tgt = y_sw - s_sw * 0.008 * s
+            dx_anc_hip = float(np.clip((x_sw - 0.020) - x_hip, -0.12, 0.12))
+            anc_hp, anc_kn, anc_ap = _solve_leg_ik_2link(dx_anc_hip, z_drop_anc, pelvis_pitch=pelvis_pitch)
+            cp_err_x = cp_x - x_tgt
+            cp_err_y = cp_y - y_tgt
+            anc_ap = float(np.clip(anc_ap + 1.8 * cp_err_x + 1.6 * pelvis_pitch + 0.30 * pitch_vel, -0.56, 0.52))
+            anc_ar = float(np.clip(-2.6 * cp_err_y + 1.0 * pelvis_roll + 0.18 * roll_vel, -0.34, 0.34))
+            anc_hr = float(np.clip(s_sw * 0.10 + 3.2 * pelvis_roll + 0.36 * roll_vel, -0.38, 0.38))
+
+            u[ctrl.act_map[f"{sw}_hip_pitch_act"]] = anc_hp
+            u[ctrl.act_map[f"{sw}_knee_act"]] = anc_kn
+            u[ctrl.act_map[f"{sw}_ankle_pitch_act"]] = anc_ap
+            u[ctrl.act_map[f"{sw}_hip_roll_act"]] = anc_hr
+            u[ctrl.act_map[f"{sw}_ankle_roll_act"]] = anc_ar
+
+            y_pel = float(data.xpos[self.pelvis_id, 1])
+            s_cl_x = self._smooth_step(min(1.0, s_raw / 0.78))
+            moving_fwd = x_sw >= self._close_x_back_0
+            cl_stride = min(0.35, abs(x_sw - self._close_x_back_0))
+            lead = float(cfg.bwd_close_lead_fwd) if moving_fwd else (float(cfg.bwd_close_lead) + 0.12 * cl_stride)
+            sgn_cl = 1.0 if moving_fwd else -1.0
+            x_cl_tgt = (1.0 - s_cl_x) * self._close_x_back_0 + s_cl_x * (x_sw - sgn_cl * lead)
+            y_cl_des = y_sw + s_st * (0.220 + 0.030 * math.sin(math.pi * s_raw))
+            x_cl_cmd = x_cl_tgt + 1.10 * (x_cl_tgt - x_st) * (0.25 + 0.75 * s_cl_x)
+            dx_cl = float(np.clip((x_cl_cmd - 0.020) - x_hip, -0.32, 0.36))
+            cl_hp, cl_kn, cl_ap = _solve_leg_ik_2link(dx_cl, z_drop_anc - clr, pelvis_pitch=0.0, ankle_extra=0.0)
+            cl_hp = float(np.clip(cl_hp - pelvis_pitch, -1.25, 0.68))
+            cl_ap = float(np.clip(cl_ap, -0.68, 0.66))
+            cl_hr = float(np.clip((y_cl_des - (y_pel + s_st * 0.110)) / 0.70 - pelvis_roll, -0.30, 0.30))
+            cl_ar = float(np.clip(-(cl_hr + pelvis_roll), -0.30, 0.30))
+
+            u[ctrl.act_map[f"{st_leg}_hip_pitch_act"]] = cl_hp
+            u[ctrl.act_map[f"{st_leg}_knee_act"]] = cl_kn
+            u[ctrl.act_map[f"{st_leg}_ankle_pitch_act"]] = cl_ap
+            u[ctrl.act_map[f"{st_leg}_hip_roll_act"]] = cl_hr
+            u[ctrl.act_map[f"{st_leg}_ankle_roll_act"]] = cl_ar
+
+            if s_raw >= 0.85 and fz_st > 80.0:
+                self._close_touched = True
+            if (self._close_touched and s_raw >= 0.94) or self.phase_t >= t_cl + 0.22:
+                self.mode = "BWD_CLOSE_SETTLE"
+                self.phase_t = 0.0
+                self._calm_t = 0.0
+
+        # PHASE 5B: BWD_CLOSE_SETTLE — Center CoM smoothly between closed feet
+        elif self.mode == "BWD_CLOSE_SETTLE":
+            ctrl._com_err_int[:] = 0.0
+            ctrl._cop_trim[:] = 0.0
+            if st["support_valid"] and fz_sw > 100.0 and fz_st > 100.0:
+                ctrl._ctrl_support_center = st["support_center"].copy()
+
+            s_rise = self._smooth_step(self.phase_t / 0.30)
+            x_mid = 0.50 * (x_sw + x_st)
+            y_mid = 0.50 * (y_sw + y_st)
+            z_drop = self.z_stand_drop - 0.025 * (1.0 - s_rise)
+            dz_lvl = float(np.clip(0.08 * pelvis_roll + 0.012 * roll_vel, -0.018, 0.018))
+
+            anc_hp, anc_kn, anc_ap = _solve_leg_ik_2link(
+                float(np.clip((x_sw - 0.020) - x_mid, -0.10, 0.10)), z_drop - s_sw * dz_lvl, pelvis_pitch=pelvis_pitch
+            )
+            cl_hp, cl_kn, cl_ap = _solve_leg_ik_2link(
+                float(np.clip((x_st - 0.020) - x_mid, -0.10, 0.10)), z_drop - s_st * dz_lvl, pelvis_pitch=pelvis_pitch
+            )
+            ap_corr = float(
+                np.clip(1.6 * (cp_x - x_mid) + 0.9 * (float(com[0]) - x_mid) + 1.5 * pelvis_pitch + 0.28 * pitch_vel, -0.32, 0.32)
+            )
+            hp_corr = float(np.clip(1.8 * pelvis_pitch + 0.26 * pitch_vel, -0.28, 0.28))
+
+            u[ctrl.act_map[f"{sw}_hip_pitch_act"]] = anc_hp + hp_corr
+            u[ctrl.act_map[f"{sw}_knee_act"]] = anc_kn
+            u[ctrl.act_map[f"{sw}_ankle_pitch_act"]] = float(np.clip(anc_ap + ap_corr, -0.68, 0.68))
+
+            u[ctrl.act_map[f"{st_leg}_hip_pitch_act"]] = cl_hp + hp_corr
+            u[ctrl.act_map[f"{st_leg}_knee_act"]] = cl_kn
+            u[ctrl.act_map[f"{st_leg}_ankle_pitch_act"]] = float(np.clip(cl_ap + ap_corr, -0.68, 0.68))
+
+            self._apply_bwd_ds_coronal(
+                ctrl, data, targets, u, sw, st_leg, s_sw, s_st, fz_sw, fz_st, y_sw, y_st, cp_y, y_mid, pelvis_roll, roll_vel
+            )
+
+            centered = (
+                self.phase_t >= 0.22
+                and min(fz_sw, fz_st) > 160.0
+                and abs(vx) < 0.08 and abs(vy) < 0.06
+                and abs(pelvis_roll) < 0.05 and abs(float(com[1]) - y_mid) < 0.040
+            )
+            if centered:
+                self._calm_t += dt
+            else:
+                self._calm_t = 0.0
+            if self._calm_t >= 0.10 or (self.phase_t >= 0.85 and min(fz_sw, fz_st) > 120.0):
+                self._u_ho_start = u.copy()
+                self.mode = "BWD_HANDOFF_BLEND"
+                self.phase_t = 0.0
+                self._pvel_lpf = float(pitch_vel)
+                ctrl._com_err_int[:] = 0.0
+                ctrl._cop_trim[:] = 0.0
+                if st["support_valid"]:
+                    ctrl._ctrl_support_center = st["support_center"].copy()
+
+        # PHASE 6: BWD_HANDOFF_BLEND — Smooth 300 ms cosine blend into B1 balance.py
+        elif self.mode == "BWD_HANDOFF_BLEND":
+            ctrl._com_err_int[:] = 0.0
+            ctrl._cop_trim[:] = 0.0
+            if st["support_valid"] and fz_l > 80.0 and fz_r > 80.0:
+                ctrl._ctrl_support_center = st["support_center"].copy()
+            u_bal = targets.astype(np.float64).copy()
+            u_bal = self._apply_b1_standing_shaping(
+                ctrl, data, st, u_bal, dt, pelvis_pitch, pitch_vel,
+                cop_des, support_center, cop_fb, support_valid, safe_x_max, cand_cop_x,
+            )
+            s = self._smooth_step(self.phase_t / float(cfg.bwd_t_handoff))
+            u = (1.0 - s) * self._u_ho_start + s * u_bal
+            if self.phase_t >= float(cfg.bwd_t_handoff):
+                self.mode = "POST_HO_SETTLE"
+                self.phase_t = 0.0
+                self._calm_t = 0.0
+
+        self._u_last = u.copy()
+        return u
