@@ -2611,6 +2611,21 @@ class LateralPushRecovery:
                 else:
                     u[out_ar] = float(np.clip(ar_sw, -0.38, 0.38))
 
+                # Stage 3 HLM-6 (LP2_LAT_SW1_MILD): Late SWING_1 slowdown for pure-lateral narrow recovery
+                if (
+                    (not self._parity_active)
+                    and (not self._launched_from_wide)
+                    and (not self._sag_yield_launch)
+                    and (not self._a2_hf_active)
+                    and ((not self._fx_pre_latched) or (abs(self._fx_pre_N) <= self.cfg.oblique_fx_deadband_N))
+                    and s_p >= 0.78
+                ):
+                    a_dn_h6 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, (s_p - 0.78) / 0.22)))
+                    dk_h6 = (0.24 - 0.12) * a_dn_h6
+                    u[out_k] = float(np.clip(u[out_k] + dk_h6, 0.03, 2.30))
+                    u[out_hp] = float(np.clip(u[out_hp] - 0.45 * dk_h6, -1.30, 0.75))
+                    u[out_ap] = float(np.clip(u[out_ap] - 0.35 * dk_h6, -0.75, 0.75))
+
             elif self._phase == "LAND_DS":
                 self._t_ph += dt
                 com_x = float(st["com"][0])

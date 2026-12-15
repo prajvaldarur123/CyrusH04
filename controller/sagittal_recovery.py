@@ -242,6 +242,21 @@ class SagittalPushRecovery:
         "right_ankle_roll_act",
         "left_ankle_roll_act",
     )
+    # Stage 3 HLM-6: Touchdown impact cushioning & compliant double-support transitions
+    _HLM6_FWD_LEG_ACT_NAMES = (
+        "right_hip_yaw_act",
+        "right_hip_roll_act",
+        "right_hip_pitch_act",
+        "right_knee_act",
+        "right_ankle_pitch_act",
+        "right_ankle_roll_act",
+        "left_hip_yaw_act",
+        "left_hip_roll_act",
+        "left_hip_pitch_act",
+        "left_knee_act",
+        "left_ankle_pitch_act",
+        "left_ankle_roll_act",
+    )
 
     def __init__(self, model: mujoco.MjModel, cfg: SagittalRecoveryConfig = None):
         self.model = model
@@ -350,6 +365,7 @@ class SagittalPushRecovery:
         self._p3_fwd_hi_t = 0.0
         self._p3_bwd_hi_t = 0.0
         self._reset_hlm5_state()
+        self._reset_hlm6_state()
 
     def _reset_hlm5_state(self) -> None:
         """Reset Stage 3 HLM-5 calm-closure smoothing buffers."""
@@ -359,6 +375,15 @@ class SagittalPushRecovery:
         self._h5_roll_t = 0.0
         self._h5_arm_f = None
         self._h5_waist_prev = None
+
+    def _reset_hlm6_state(self) -> None:
+        """Reset Stage 3 HLM-6 touchdown compliance and bumpless transition buffers."""
+        self._h6_prev_mode = "INACTIVE"
+        self._h6_u_prev = None
+        self._h6_blend_u0 = None
+        self._h6_blend_t = 0.0
+        self._h6_cush_active = False
+        self._h6_cor_active = False
 
     @property
     def is_inactive(self) -> bool:
@@ -797,6 +822,7 @@ class SagittalPushRecovery:
                 self._yielded_to_lat_dir = s_dir
                 self._d3_yield_count += 1
                 self._reset_hlm5_state()
+                self._reset_hlm6_state()
                 if lat_rec is not None and lat_rec.is_inactive:
                     obs = lat_rec.observer
                     obs.prev_com_vel = None
@@ -846,6 +872,7 @@ class SagittalPushRecovery:
                 self._a2_diag_band = False
                 self._bwd_sus_t = 0.0
                 self._reset_hlm5_state()
+                self._reset_hlm6_state()
                 return
 
         if self.mode != "INACTIVE":
@@ -1331,6 +1358,114 @@ class SagittalPushRecovery:
         self._h5_u_prev = u.copy()
         return u.astype(np.float32)
 
+    def _apply_hlm6_touchdown_compliance(
+        self,
+        ctrl,
+        data: mujoco.MjData,
+        st: dict,
+        targets: np.ndarray,
+        dt: float,
+        pelvis_roll: float,
+        roll_vel: float,
+        m_pre: str,
+        pt_pre: float,
+        out: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Stage 3 HLM-6 compliant touchdown attenuation strictly during single-step,
+        non-diagonal, post-push forward LAND_SPLIT landings (backward BWD_LAND_SPLIT
+        is intentionally untouched to preserve staggered backward-to-lateral yields).
+        """
+        u = out.astype(np.float64)
+        if self.mode == "INACTIVE":
+            self._h6_prev_mode = "INACTIVE"
+            self._h6_u_prev = u.copy()
+            self._h6_blend_u0 = None
+            self._h6_cush_active = False
+            self._h6_cor_active = False
+            return out
+
+        eligible = (
+            self.step_count <= 1
+            and self.bwd_step_count <= 1
+            and (not self._diag_active)
+            and (not self._wide_lat_entry)
+        )
+
+        if eligible and m_pre == "LAND_SPLIT":
+            if m_pre != self._h6_prev_mode:
+                push_ended = abs(float(self.fx_lpf)) < 48.0
+                self._h6_cush_active = push_ended
+                self._h6_cor_active = push_ended
+                if push_ended and self._h6_u_prev is not None:
+                    self._h6_blend_u0 = self._h6_u_prev.copy()
+                    self._h6_blend_t = 0.0
+
+            if self._h6_cor_active:
+                sw = self.swing_leg
+                st_leg = self.stance_leg
+                s_st = +1.0 if st_leg == "left" else -1.0
+                s_fr = -s_st
+                sw_sid = self.r_sole_id if sw == "right" else self.l_sole_id
+                st_sid = self.l_sole_id if sw == "right" else self.r_sole_id
+                x_sw = float(data.site_xpos[sw_sid, 0])
+                x_st = float(data.site_xpos[st_sid, 0])
+                frac_front = (float(st["com"][0]) - x_st) / max(x_sw - x_st, 0.05) if (x_sw - x_st) > 0.05 else 0.5
+                if not ((dt <= 0.008) and ((self.step_count >= 2) or (frac_front > 0.66))):
+                    y_mid = 0.5 * (float(data.site_xpos[sw_sid, 1]) + float(data.site_xpos[st_sid, 1]))
+                    hr_sub = float(np.clip(pelvis_roll, -0.18, 0.18))
+                    self._apply_continuous_ds_coronal(
+                        ctrl,
+                        targets,
+                        u,
+                        sw,
+                        st_leg,
+                        s_fr,
+                        s_st,
+                        float(st["fz_right"] if sw == "right" else st["fz_left"]),
+                        float(st["fz_left"] if sw == "right" else st["fz_right"]),
+                        y_mid,
+                        float(st["capture_point"][1]),
+                        pelvis_roll,
+                        roll_vel,
+                        hr_sub,
+                        hr_sub,
+                        settle_flat=False,
+                    )
+
+            if self._h6_cush_active:
+                if abs(float(self.fx_lpf)) > 85.0 and pt_pre > 0.045:
+                    self._h6_cush_active = False
+                elif pt_pre < 0.090:
+                    sw = self.swing_leg
+                    fz_sw = float(st["fz_right"] if sw == "right" else st["fz_left"])
+                    kn_ai = ctrl.act_map[f"{sw}_knee_act"]
+                    jid_kn = int(self.model.actuator_trnid[kn_ai, 0])
+                    q_kn = float(data.qpos[self.model.jnt_qposadr[jid_kn]])
+                    qd_kn = float(data.qvel[self.model.jnt_dofadr[jid_kn]])
+                    w_td = 1.0 - self._smooth_step(pt_pre / 0.090)
+                    kn_yield = 0.10 * float(np.clip((fz_sw - 500.0) / 1400.0, 0.0, 1.0)) + 0.04 * max(0.0, qd_kn)
+                    kn_soft = max(u[kn_ai], min(1.05, 0.72 * q_kn + 0.28 * u[kn_ai] + kn_yield))
+                    u[kn_ai] = (1.0 - w_td) * u[kn_ai] + w_td * kn_soft
+
+                if self._h6_blend_u0 is not None:
+                    self._h6_blend_t += dt
+                    s_b = min(1.0, self._h6_blend_t / 0.042)
+                    w_b = 0.5 * (1.0 - math.cos(math.pi * s_b))
+                    for nm in self._HLM6_FWD_LEG_ACT_NAMES:
+                        ai = ctrl.act_map[nm]
+                        u[ai] = (1.0 - w_b) * self._h6_blend_u0[ai] + w_b * u[ai]
+                    if s_b >= 1.0 - 1e-9:
+                        self._h6_blend_u0 = None
+        else:
+            self._h6_blend_u0 = None
+            self._h6_cush_active = False
+            self._h6_cor_active = False
+
+        self._h6_prev_mode = m_pre
+        self._h6_u_prev = u.copy()
+        return u.astype(np.float32)
+
     def post_control_shape(
         self,
         ctrl,
@@ -1350,14 +1485,16 @@ class SagittalPushRecovery:
         cand_cop_x: float,
     ) -> np.ndarray:
         """
-        Outer sagittal recovery shaping with Stage ZF-3 & Stage 3 HLM-5 extensions:
+        Outer sagittal recovery shaping with Stage ZF-3 & Stage 3 HLM-5/HLM-6 extensions:
           - Priority 3: tighter bwd_close_lead_fwd (0.022 m) on diagonal bwd_step_count >= 2
           - Priority 1: wide-stance LAT -> SAG SWING_FWD(s=2) dx_sw_hip <= 0.38 m cap
           - CF-Z2: diagonal multi-step s>=2 yaw-rotated swing preservation, already-closed
             LAND_SPLIT skip to CLOSE_SETTLE, and yaw-frame stride-scaled CLOSE_SWING
           - HLM-5: smooth upper-body, roll-entry, and flat-foot coordination in single-step closure/settle
+          - HLM-6: compliant touchdown cushioning & bumpless entry on post-push split landings
         """
         m_pre = self.mode
+        pt_pre = self.phase_t
         saved_sc = ctrl._ctrl_support_center.copy() if ctrl._ctrl_support_center is not None else None
         if self._diag_active and self.mode == "BWD_CLOSE_SWING" and self.bwd_step_count >= 2:
             orig_cfg = self.cfg
@@ -1376,7 +1513,10 @@ class SagittalPushRecovery:
                 pelvis_pitch, pitch_vel, pelvis_roll, roll_vel,
                 cop_des, support_center, cop_fb, support_valid, safe_x_max, cand_cop_x,
             )
-        return self._apply_hlm5_calm_coordination(ctrl, st, out, dt, m_pre, saved_sc)
+        out = self._apply_hlm5_calm_coordination(ctrl, st, out, dt, m_pre, saved_sc)
+        return self._apply_hlm6_touchdown_compliance(
+            ctrl, data, st, targets, dt, pelvis_roll, roll_vel, m_pre, pt_pre, out
+        )
 
     def _post_control_shape_p12(
         self,
