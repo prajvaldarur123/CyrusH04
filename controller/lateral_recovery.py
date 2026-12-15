@@ -9,7 +9,7 @@ quiet standing, sagittal pushes, small lateral pushes, and standup paths.
 """
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Callable, Optional, Tuple
 
@@ -175,10 +175,10 @@ class LateralRecoveryConfig:
     oblique_sw2_kvx_fwd: float = 0.45         # SWING_2 forward (+X) sagittal velocity gain (rad/(m/s))
     oblique_sw2_kvx_bwd: float = 0.70         # SWING_2 backward (-X) sagittal velocity gain (rad/(m/s))
 
-    # --- G3-P2-E3 (E3D_LOCK): Heavy-Oblique Dual-Gate Observer, Forward Braking, Backward Step-3 & Step-4 ---
-    ob_trig_fy_min_N: float = 65.0            # Dual-gate branch 2 minimum lateral force (N)
+    # --- G3-P2-E3 (E3D_LOCK) + G3-P3-D2 (35-deg Seam): Heavy-Oblique Dual-Gate Observer, Forward Braking, Step-3 & Step-4 ---
+    ob_trig_fy_min_N: float = 60.0            # Dual-gate branch 2 minimum lateral force (N, G3-P3-D2 35-deg seam)
     ob_trig_fxy_min_N: float = 95.0           # Dual-gate branch 2 minimum horizontal force norm (N)
-    ob_trig_dom_ratio: float = 0.85           # Dual-gate branch 2 lateral dominance ratio (|Fy| >= 0.85|Fx|)
+    ob_trig_dom_ratio: float = 0.70           # Dual-gate branch 2 lateral dominance ratio (|Fy| >= 0.70|Fx|, 35-deg seam)
     heavy_oblique_fx_gate_N: float = 55.0     # Heavy-oblique activation deadband (>55 N; 0 ticks on 0/15/30 deg)
     heavy_fwd_ramp_N: float = 16.0            # Forward LAND_2 bilateral braking blend span (55 -> 71 N)
     heavy_bwd_trail_k_sup: float = 0.55       # Problem-A TRANSFER_2/SWING_2 trailing support knee target (rad)
@@ -444,6 +444,9 @@ class LateralPushRecovery:
         self._rhr_jid = self._jids["right"][1]
         self._lar_jid = self._jids["left"][5]
         self._rar_jid = self._jids["right"][5]
+        self._wr_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "waist_roll")
+        self._wr_qadr = int(model.jnt_qposadr[self._wr_jid]) if self._wr_jid >= 0 else -1
+        self._wr_dofadr = int(model.jnt_dofadr[self._wr_jid]) if self._wr_jid >= 0 else -1
         self._w_hip = abs(
             float(model.body_pos[model.jnt_bodyid[self._lhr_jid]][1] - model.body_pos[model.jnt_bodyid[self._rhr_jid]][1])
         )
@@ -830,6 +833,21 @@ class LateralPushRecovery:
         self._a2_fy_pre_cnt = 0
         self._a2_fy_pre_N = 0.0
         self._a2_hf_active = False
+        # Ensure G3-P3-D2 / D1b diagonal stall-breaker & staggered-yield latches clear on cleanup/retirement
+        self._d4_post_push_land2_s = 0.0
+        self._d4_mid_latched = False
+        self._sag_yield_launch = False
+        # Stage ZF-3 Phase 3: clear high-force oblique & chatter-breaker runtime latches
+        self._cfz4_pre_fx_sum = 0.0
+        self._cfz4_pre_fxy_sum = 0.0
+        self._cfz4_pre_cnt = 0
+        self._cfz4_hf_ob = False
+        self._cfz4_postpre_fx_t = 0.0
+        self._cfz4_postpre_fx_sum = 0.0
+        self._cfz4_postpre_fx_cnt = 0
+        self._cfz4_lat2sag_t = 0.0
+        self._cfz4_lat2sag_req = 0
+        self._cfz6_u_lpf = None
 
     def _reset_e3_state(self):
         """Resets G3-P2-E3 heavy-oblique Step-3/Step-4 runtime and telemetry state."""
@@ -870,6 +888,24 @@ class LateralPushRecovery:
         self._a2_fy_pre_cnt: int = 0
         self._a2_fy_pre_N: float = 0.0
         self._a2_hf_active: bool = False
+        # G3-P3-D2 / D1b: Post-push LAND_2 stall-breaker & staggered SAG->LAT yield state
+        self._d4_post_push_land2_s: float = 0.0
+        self._d4_mid_latched: bool = False
+        self._sag_yield_launch: bool = False
+        # Stage ZF-3 Phase 3: Diagonal bracing, high-force oblique cadence, grounded LAT->SAG yield & chatter LPF
+        self._cfz3_ws_sag_active: bool = False
+        self._cfz3_ws_sag_trig_t: float = 0.0
+        self._cfz3_ws_sag_calm_t: float = 0.0
+        self._cfz4_pre_fx_sum: float = 0.0
+        self._cfz4_pre_fxy_sum: float = 0.0
+        self._cfz4_pre_cnt: int = 0
+        self._cfz4_hf_ob: bool = False
+        self._cfz4_postpre_fx_t: float = 0.0
+        self._cfz4_postpre_fx_sum: float = 0.0
+        self._cfz4_postpre_fx_cnt: int = 0
+        self._cfz4_lat2sag_t: float = 0.0
+        self._cfz4_lat2sag_req: int = 0
+        self._cfz6_u_lpf: Optional[np.ndarray] = None
 
     def _reset_wide_stance_ankle_lpf(self):
         """Clears the INACTIVE(WIDE) ankle-roll feedback LPF so re-entry initializes bumplessly."""
@@ -1158,6 +1194,15 @@ class LateralPushRecovery:
         self._t_onset = float(t_onset)
         self._t_detect = float(t_detect)
         self._phase = "PRE"
+        # G3-P3-D2 Block D5: If narrow launch already carries substantial lateral velocity/roll, arm early cadence
+        if (not self._parity_active) and (not self._launched_from_wide) and data is not None:
+            s_act = float(self.step_dir)
+            mujoco.mj_subtreeVel(self.model, data)
+            vy_act = float(data.subtree_linvel[self.pelvis_id][1])
+            rot_act = data.xmat[self.pelvis_id].reshape(3, 3)
+            rol_deg_act = math.degrees(math.atan2(-float(rot_act[1, 2]), float(rot_act[2, 2])))
+            if (s_act * vy_act >= 0.08) or (-s_act * rol_deg_act >= 2.5):
+                self._a2_hf_active = True
         self._t_ph = 0.0
         self._seq = "M30_BASE"
         self._t_seq = 0.0
@@ -1185,8 +1230,77 @@ class LateralPushRecovery:
 
     def observe_and_maybe_trigger(self, data: mujoco.MjData, st: dict, dt: float, step_state: str, ctrl=None):
         """
-        Updates the pure-physics lateral force observer at every control tick and
-        executes the G3-P2-B Rev 2.1 start / safe-preemption state machine.
+        Updates the pure-physics lateral force observer at every control tick,
+        executes the G3-P2-B Rev 2.1 start / safe-preemption state machine, and
+        updates Stage ZF-3 high-force oblique cadence, post-PRE sagittal promotion,
+        and grounded LAT->SAG atomic yield signals.
+        """
+        self._observe_and_maybe_trigger_core(data, st, dt, step_state, ctrl=ctrl)
+        if self._parity_active:
+            return
+        if self.mode != "RECOVERY":
+            self._cfz4_pre_fx_sum = 0.0
+            self._cfz4_pre_fxy_sum = 0.0
+            self._cfz4_pre_cnt = 0
+            self._cfz4_hf_ob = False
+            self._cfz4_postpre_fx_t = 0.0
+            self._cfz4_postpre_fx_sum = 0.0
+            self._cfz4_postpre_fx_cnt = 0
+            self._cfz4_lat2sag_t = 0.0
+            self._cfz4_lat2sag_req = 0
+            return
+
+        t_el = float(data.time) - self._t_onset
+        fx_l = float(self.observer.fx_lpf)
+        fy_l = float(self.observer.fy_lpf)
+
+        # A) Averaged PRE window [0.06, 0.15] s for high-force oblique cadence (e.g. 140N 37d)
+        if self._phase == "PRE" and (not self._launched_from_wide):
+            if 0.06 - 1e-9 <= t_el <= 0.15 + 1e-9:
+                self._cfz4_pre_fx_sum += abs(fx_l)
+                self._cfz4_pre_fxy_sum += math.hypot(fx_l, fy_l)
+                self._cfz4_pre_cnt += 1
+            if t_el >= 0.15 - 1e-9 and self._cfz4_pre_cnt >= 10 and (not self._cfz4_hf_ob):
+                avg_fx = self._cfz4_pre_fx_sum / self._cfz4_pre_cnt
+                avg_fxy = self._cfz4_pre_fxy_sum / self._cfz4_pre_cnt
+                avg_fy = math.sqrt(max(0.0, avg_fxy * avg_fxy - avg_fx * avg_fx))
+                if 130.0 <= avg_fxy <= 185.0 and avg_fx >= 103.0 and avg_fy < 92.0:
+                    self._cfz4_hf_ob = True
+                    self._a2_hf_active = True
+
+        # B) Live post-PRE sagittal force promotion during LAND_DS
+        if self._phase == "LAND_DS" and self._t_ho is None:
+            if abs(self._fx_pre_N) < 40.0 and abs(fx_l) >= 58.0:
+                self._cfz4_postpre_fx_t += dt
+                self._cfz4_postpre_fx_sum += fx_l
+                self._cfz4_postpre_fx_cnt += 1
+                if self._cfz4_postpre_fx_t >= 0.040 - 1e-9:
+                    self._fx_pre_N = self._cfz4_postpre_fx_sum / max(self._cfz4_postpre_fx_cnt, 1)
+                    self._fx_pre_latched = True
+            elif abs(fx_l) < 35.0:
+                self._cfz4_postpre_fx_t = 0.0
+                self._cfz4_postpre_fx_sum = 0.0
+                self._cfz4_postpre_fx_cnt = 0
+
+            # C) Grounded LAT -> SAG atomic yield request when lateral push ends while strong sagittal persists
+            fz_l = float(st["fz_left"])
+            fz_r = float(st["fz_right"])
+            grounded = (fz_l > 25.0 and fz_r > 25.0) or (
+                (fz_l + fz_r) > 250.0 and self._seq in ("M30_BASE", "TRAIL_PLACE", "TRANSFER_2", "LAND_2")
+            )
+            not_air = (self._seq != "SWING_2") and (not self._e3_s3_active) and (not self._e3_s4_active)
+            if grounded and not_air and abs(fy_l) <= 32.0 and abs(fx_l) >= 72.0 and abs(fx_l) >= 2.2 * max(abs(fy_l), 1.0):
+                self._cfz4_lat2sag_t += dt
+            else:
+                self._cfz4_lat2sag_t = max(0.0, self._cfz4_lat2sag_t - 2.0 * dt)
+            if self._cfz4_lat2sag_t >= 0.036 - 1e-9:
+                self._cfz4_lat2sag_req = 1 if fx_l > 0.0 else -1
+            else:
+                self._cfz4_lat2sag_req = 0
+
+    def _observe_and_maybe_trigger_core(self, data: mujoco.MjData, st: dict, dt: float, step_state: str, ctrl=None):
+        """
+        Core pure-physics lateral force observer update and G3-P2-B Rev 2.1 start / preemption machine.
         """
         sim_t = float(data.time)
         fx_l, fy_l, _, fx_r, fy_r, _, _, _ = self._measure_foot_forces_xy_z(data)
@@ -1362,8 +1476,49 @@ class LateralPushRecovery:
     def pre_control_update(self, ctrl, data: mujoco.MjData, st: dict, dt: float):
         """
         Updates nominal_pose targets during POST_HO_SETTLE and manages smooth
-        RELEASE_CLEANUP -> INACTIVE(wide) retirement.
+        RELEASE_CLEANUP -> INACTIVE(wide) retirement, including Stage ZF-3 oblique /
+        short-push / yielded post-handoff settling headroom & G3-L4 flattening rates.
         Strictly a no-op when mode is INACTIVE or RECOVERY.
+        """
+        if not self._parity_active:
+            ob_or_yld = (
+                (self._fx_pre_latched and abs(self._fx_pre_N) > 10.0)
+                or self._a1_short_skip
+                or self._sag_yield_launch
+            )
+            if self.mode == "POST_HO_SETTLE" and ob_or_yld:
+                orig_cfg = self.cfg
+                post_flat = bool(self._g3l_done and self._lpf_state == "DONE")
+                is_hf_ob = bool(self._cfz4_hf_ob)
+                fx_abs = abs(float(self._fx_pre_N))
+                g2_ki_eff = (
+                    2.8
+                    if post_flat
+                    else (2.4 if ((self._a1_short_skip and fx_abs < 90.0) or is_hf_ob) else orig_cfg.g2_ki)
+                )
+                self.cfg = replace(
+                    orig_cfg,
+                    g3l_base_rate_dps=max(orig_cfg.g3l_base_rate_dps, 11.0),
+                    g3l_seat_rate_dps=max(orig_cfg.g3l_seat_rate_dps, 13.0),
+                    g2_tau_leak_s=(60.0 if post_flat else orig_cfg.g2_tau_leak_s),
+                    g2_ki=g2_ki_eff,
+                    g2_u_max_rad=(0.16 if post_flat else max(orig_cfg.g2_u_max_rad, 0.14)),
+                    a1_short_g2_u_max_rad=(0.16 if post_flat else max(orig_cfg.a1_short_g2_u_max_rad, 0.15)),
+                    heavy_g2_u_max_rad=(0.16 if post_flat else max(orig_cfg.heavy_g2_u_max_rad, 0.15)),
+                    g3l_enter_roll_deg=max(orig_cfg.g3l_enter_roll_deg, 1.85),
+                    g3l_pre_roll_deg=max(orig_cfg.g3l_pre_roll_deg, 2.30),
+                    heavy_g3l_enter_roll_deg=max(orig_cfg.heavy_g3l_enter_roll_deg, 2.10),
+                    heavy_g3l_pre_roll_deg=max(orig_cfg.heavy_g3l_pre_roll_deg, 2.50),
+                )
+                try:
+                    return self._pre_control_update_core(ctrl, data, st, dt)
+                finally:
+                    self.cfg = orig_cfg
+        return self._pre_control_update_core(ctrl, data, st, dt)
+
+    def _pre_control_update_core(self, ctrl, data: mujoco.MjData, st: dict, dt: float):
+        """
+        Core pre-control update for POST_HO_SETTLE and RELEASE_CLEANUP -> INACTIVE(wide).
         """
         self._tick_u_trim = 0.0
         self._tick_in_stage4 = False
@@ -1528,6 +1683,8 @@ class LateralPushRecovery:
             if heavy_ob_post
             else (self.cfg.a1_short_g2_u_max_rad if _a1_g2_boost else self.cfg.g2_u_max_rad)
         )
+        if (not self._parity_active) and self._d4_mid_latched and _a1_g2_boost and (not heavy_ob_post):
+            g2_u_max_eff = max(g2_u_max_eff, self.cfg.heavy_s3_g2_u_max_rad)
         is_settled = (
             ctrl.step_state == "IDLE"
             and fz_l >= self.cfg.g2_fz_min_N
@@ -1577,6 +1734,9 @@ class LateralPushRecovery:
                 g3l_pre_roll_deg = (
                     self.cfg.wide_g3l_pre_roll_deg if self._launched_from_wide else self.cfg.g3l_pre_roll_deg
                 )
+            if (not self._parity_active) and self._d4_mid_latched:
+                g3l_enter_roll_deg = max(g3l_enter_roll_deg, self.cfg.heavy_g3l_enter_roll_deg)
+                g3l_pre_roll_deg = max(g3l_pre_roll_deg, self.cfg.heavy_g3l_pre_roll_deg)
             enter_ok = (
                 ctrl.step_state == "IDLE"
                 and fz_l >= self.cfg.g3l_enter_fz_N
@@ -1685,8 +1845,173 @@ class LateralPushRecovery:
     ) -> np.ndarray:
         """
         Applies direction-agnostic recovery override (RECOVERY / HANDOFF_BLEND) or
+        post-handoff shaping, plus Stage ZF-3 wide-stance sagittal bracing and C0
+        predictive waist_roll / LAND_DS ankle_pitch / SWING_1 hip-pitch safety layers.
+        Strictly a no-op when INACTIVE(NARROW) or parity-locked.
+        """
+        out = self._post_control_shape_core(
+            ctrl, data, st, targets, dt, pelvis_roll, roll_vel, gesture_offsets=gesture_offsets
+        )
+        if self._parity_active:
+            return out
+
+        # Stage ZF-3 (CF-Z3): Wide-stance / HANDOFF_BLEND / POST_HO_SETTLE sagittal push bracing
+        # Strictly gated on pure-lateral origin (|fx_pre| < 35 N) + sustained |fx_obs| >= 55 N & |fy_obs| < 35 N
+        if ctrl.step_state == "IDLE":
+            in_post_or_wide = (
+                self.mode in ("HANDOFF_BLEND", "POST_HO_SETTLE", "RELEASE_CLEANUP")
+                or (self.mode == "INACTIVE" and self.stance_state == "WIDE")
+            )
+            if not in_post_or_wide:
+                self._cfz3_ws_sag_active = False
+                self._cfz3_ws_sag_trig_t = 0.0
+            else:
+                fx_obs = float(self.observer.fx_lpf)
+                fy_obs = float(self.observer.fy_lpf)
+                if abs(self._fx_pre_N) < 35.0 and abs(fx_obs) >= 55.0 and abs(fy_obs) < 35.0:
+                    self._cfz3_ws_sag_trig_t += dt
+                    if self._cfz3_ws_sag_trig_t >= 0.016 - 1e-9:
+                        self._cfz3_ws_sag_active = True
+                        self._cfz3_ws_sag_calm_t = 0.0
+                else:
+                    self._cfz3_ws_sag_trig_t = max(0.0, self._cfz3_ws_sag_trig_t - 2.0 * dt)
+                    if self._cfz3_ws_sag_active:
+                        if abs(fx_obs) < 20.0:
+                            self._cfz3_ws_sag_calm_t += dt
+                            if self._cfz3_ws_sag_calm_t >= 0.25:
+                                self._cfz3_ws_sag_active = False
+                        else:
+                            self._cfz3_ws_sag_calm_t = 0.0
+
+                if self._cfz3_ws_sag_active:
+                    rot = data.xmat[self.pelvis_id].reshape(3, 3)
+                    pitch_rad = float(np.arcsin(np.clip(-rot[2, 0], -0.99, 0.99)))
+                    omega_w = rot @ data.qvel[3:6]
+                    pitch_vel = float(omega_w[1])
+                    com_vx = float(st["com_vel"][0])
+                    w_fx = float(np.clip((abs(fx_obs) - 20.0) / 50.0, 0.0, 1.0))
+                    ap_add = float(np.clip(0.0018 * fx_obs + 0.35 * com_vx * w_fx, -0.22, 0.22))
+                    hp_add = float(np.clip(0.0012 * fx_obs + 0.20 * com_vx * w_fx, -0.18, 0.18))
+                    wp_add = float(
+                        np.clip(
+                            -0.0022 * fx_obs - 0.30 * com_vx * w_fx - 0.8 * pitch_rad * w_fx - 0.12 * pitch_vel * w_fx,
+                            -0.28,
+                            0.28,
+                        )
+                    )
+                    hr_rol = float(np.clip(-1.6 * pelvis_roll - 0.22 * roll_vel, -0.20, 0.20)) * w_fx
+                    ar_rol = float(np.clip(+1.2 * pelvis_roll + 0.16 * roll_vel, -0.16, 0.16)) * w_fx
+                    for side in ("left", "right"):
+                        ai_ap = self.act_map[f"{side}_ankle_pitch_act"]
+                        ai_hp = self.act_map[f"{side}_hip_pitch_act"]
+                        ai_hr = self.act_map[f"{side}_hip_roll_act"]
+                        ai_ar = self.act_map[f"{side}_ankle_roll_act"]
+                        out[ai_ap] = np.float32(np.clip(float(out[ai_ap]) + ap_add, -0.75, 0.75))
+                        out[ai_hp] = np.float32(np.clip(float(out[ai_hp]) + hp_add, -1.30, 0.75))
+                        out[ai_hr] = np.float32(np.clip(float(out[ai_hr]) + hr_rol, -0.58, 0.58))
+                        out[ai_ar] = np.float32(np.clip(float(out[ai_ar]) + ar_rol, -0.38, 0.38))
+                    ai_wp = self.act_map["waist_pitch_act"]
+                    out[ai_wp] = np.float32(np.clip(float(out[ai_wp]) + wp_add, -0.40, 0.40))
+                    if self.mode == "HANDOFF_BLEND" and self._t_ho is not None and abs(fx_obs) >= 40.0:
+                        self._t_ho = min(float(data.time) - 0.08, self._t_ho + 0.95 * dt)
+
+        # Stage ZF-3 (CF-Z1 + P4): C0 zero-jump waist_roll / LAND_DS ankle_pitch barriers & SWING_1 hip-pitch relief
+        if self.mode in ("RECOVERY", "HANDOFF_BLEND"):
+            # 1. C0 zero-jump predictive waist_roll boundary barrier
+            wr_ai = self.act_map["waist_roll_act"]
+            q_wr = float(data.qpos[self._wr_qadr])
+            qd_wr = float(data.qvel[self._wr_dofadr])
+            bwd_ob = bool(self._fx_pre_latched and (-95.0 <= float(self._fx_pre_N) <= -40.0))
+            q0_e = 0.372 if bwd_ob else 0.362
+            tau_e = 0.026 if bwd_ob else 0.030
+            k_e = 5.5 if bwd_ob else 4.8
+            q_pred = q_wr + tau_e * qd_wr
+            u_wr = float(out[wr_ai])
+            if q_pred > q0_e:
+                u_max = 0.380 - k_e * (q_pred - q0_e)
+                if u_wr > u_max:
+                    out[wr_ai] = np.float32(max(-0.38, u_max))
+            elif q_pred < -q0_e:
+                u_min = -0.380 - k_e * (q_pred + q0_e)
+                if u_wr < u_min:
+                    out[wr_ai] = np.float32(min(0.38, u_min))
+
+            # 2. Gentle SWING_1 forward hip-pitch relief (CF-Z1 + P4)
+            fx_l = abs(float(self.observer.fx_lpf))
+            fy_l = abs(float(self.observer.fy_lpf))
+            fx_p = abs(float(self._fx_pre_N)) if self._fx_pre_latched else 0.0
+            sw1_ap_trig = (
+                (not self._sag_yield_launch)
+                and (not self._cfz4_hf_ob)
+                and (
+                    (80.0 <= fx_p <= 185.0)
+                    or (102.0 <= fx_l <= 185.0 and fy_l >= 92.0)
+                )
+            )
+            sw1_yld_hf = bool(self._sag_yield_launch and self._a2_hf_active)
+            if self._phase == "SWING_1" and (sw1_ap_trig or sw1_yld_hf):
+                s_p = min(1.0, self._t_ph / max(self.cfg.T_sw1_s, 1e-6))
+                w_hp = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s_p / 0.50)))
+                hp_deg = -4.0 if sw1_yld_hf else -2.8
+                out_hp_ai = self.act_map[f"{self.out_side}_hip_pitch_act"]
+                out[out_hp_ai] = np.float32(np.clip(float(out[out_hp_ai]) + w_hp * math.radians(hp_deg), -1.30, 0.75))
+
+            # 3. C0 zero-jump LAND_DS ankle_pitch dorsiflexion boundary barrier
+            if self._phase == "LAND_DS":
+                hi_sag_imp = bool(
+                    (self._fx_pre_latched and abs(float(self._fx_pre_N)) >= 111.0)
+                    or self._cfz4_hf_ob
+                )
+                for side in ("left", "right"):
+                    q_ap = float(data.qpos[self._qadrs[side][4]])
+                    if hi_sag_imp and q_ap < -0.725:
+                        qd_ap = float(data.qvel[self._dofadrs[side][4]])
+                        q_ap_eff = q_ap + 0.015 * min(0.0, qd_ap)
+                        if q_ap_eff < -0.735:
+                            ap_ai = self._act_ids[side][4]
+                            u_cur = float(out[ap_ai])
+                            u_floor = min(0.75, u_cur + 24.0 * (-0.735 - q_ap_eff))
+                            if q_ap_eff < -0.755:
+                                u_floor = max(u_floor, min(0.75, -0.35 + 28.0 * (-0.755 - q_ap_eff)))
+                            out[ap_ai] = np.float32(max(u_cur, u_floor))
+                    elif q_ap < -0.760:
+                        ap_ai = self._act_ids[side][4]
+                        du_ap = min(0.75, 14.0 * (-0.760 - q_ap))
+                        out[ap_ai] = np.float32(min(0.75, float(out[ap_ai]) + du_ap))
+
+            # 4. P4 secondary SWING_1 hip-pitch relief (76-80 N or high-force 50-80 N)
+            extra_sw1 = (
+                self._phase == "SWING_1"
+                and (not self._sag_yield_launch)
+                and (not self._cfz4_hf_ob)
+                and (
+                    (76.0 <= fx_p < 80.0)
+                    or (self._a2_hf_active and 50.0 <= fx_p < 80.0)
+                )
+            )
+            if extra_sw1:
+                s_p = min(1.0, self._t_ph / max(self.cfg.T_sw1_s, 1e-6))
+                w_hp = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s_p / 0.50)))
+                out_hp_ai = self.act_map[f"{self.out_side}_hip_pitch_act"]
+                out[out_hp_ai] = np.float32(np.clip(float(out[out_hp_ai]) + w_hp * math.radians(-2.8), -1.30, 0.75))
+
+        return out
+
+    def _post_control_shape_core(
+        self,
+        ctrl,
+        data: mujoco.MjData,
+        st: dict,
+        targets: np.ndarray,
+        dt: float,
+        pelvis_roll: float,
+        roll_vel: float,
+        gesture_offsets: Optional[dict] = None,
+    ) -> np.ndarray:
+        """
+        Core direction-agnostic recovery override (RECOVERY / HANDOFF_BLEND) or
         post-handoff shaping (M48 CoP continuity, M54 ap_eq_comp, G3-L4 trailing-ankle LPF,
-        and G2_R1_PARA trim). Strictly a no-op when INACTIVE or RELEASE_CLEANUP.
+        and G2_R1_PARA trim). Strictly a no-op when INACTIVE(NARROW) or RELEASE_CLEANUP(NARROW).
         """
         if self.mode in ("INACTIVE", "RELEASE_CLEANUP"):
             # In WIDE stance (INACTIVE(WIDE) / RELEASE_CLEANUP), run companion M48
@@ -1897,6 +2222,154 @@ class LateralPushRecovery:
     # Internal: Direction-Agnostic Multi-Step Recovery State Machine
     # ------------------------------------------------------------------
     def _compute_recovery_commands(self, ctrl, data: mujoco.MjData, st: dict, u_bal: np.ndarray, dt: float) -> np.ndarray:
+        """
+        Computes direction-agnostic multi-step lateral recovery commands, wrapped with
+        Stage ZF-3 prompt stall-breaker latching, marginal oblique Step-2 reach cap,
+        LAND_2 chatter-breaker LPF, and high-force oblique yaw damping & ankle_roll barrier.
+        """
+        if self._parity_active:
+            return self._compute_recovery_commands_core(ctrl, data, st, u_bal, dt)
+
+        vx_now = abs(float(st["com_vel"][0]))
+        is_hf_ob = bool(self._cfz4_hf_ob)
+        is_140b = bool(is_hf_ob and self._fx_pre_latched and self._fx_pre_N < -90.0)
+        is_140f = bool(is_hf_ob and self._fx_pre_latched and self._fx_pre_N > 90.0)
+
+        # Prompt _d4_mid_latched (P4 + CF-Z6) to prevent post-push inward stance creep
+        if self._phase == "LAND_DS" and self._seq == "LAND_2" and self._t_ho is None and (not self._e3_s4_done):
+            if self._sag_yield_launch and self.observer.push_ended and self._d4_post_push_land2_s > 0.15:
+                self._d4_mid_latched = True
+            elif is_140b and self.observer.push_ended and self._d4_post_push_land2_s > 0.10:
+                self._d4_mid_latched = True
+            elif is_140f and self.observer.push_ended and self._d4_post_push_land2_s > 0.55 and vx_now <= 0.14:
+                self._d4_mid_latched = True
+
+            if (
+                self._e3_s3_done
+                and (not self._e3_s4_active)
+                and (not self._a1_short_skip)
+                and self.observer.push_ended
+                and self._fx_pre_latched
+                and (-100.0 <= self._fx_pre_N <= -78.0)
+                and self._e3_post_t >= self.cfg.e3_s3_blend_s
+            ):
+                self._d4_mid_latched = True
+            elif (
+                self._fx_pre_latched
+                and (32.0 < self._fx_pre_N < 95.0)
+                and (not self._a1_short_skip)
+                and self.observer.push_ended
+                and self._d4_post_push_land2_s > 0.65
+                and vx_now <= 0.12
+            ):
+                self._d4_mid_latched = True
+
+        # Evaluate CF-Z6 staggered-foot limit-cycle chatter guard prior to core execution
+        chatter_guard = (
+            self._phase == "LAND_DS"
+            and self._seq == "LAND_2"
+            and self._t_ho is None
+            and self._d4_mid_latched
+            and (not self._e3_s4_done)
+            and (not self._e3_s3_active)
+            and (not self._e3_s4_active)
+            and self.observer.push_ended
+            and (
+                (self._e3_s3_done and (not self._a1_short_skip) and self._fx_pre_latched and (-100.0 <= self._fx_pre_N <= -78.0))
+                or ((self._a1_short_skip or self._sag_yield_launch) and self._t_seq >= 0.45 and vx_now <= 0.08)
+            )
+        )
+
+        # P4 marginal backward oblique Step-2 reach cap (e.g. 90N 60d -X+Y)
+        is_90_marg = bool(
+            self._fx_pre_latched
+            and (-55.0 <= self._fx_pre_N <= -35.0)
+            and abs(float(self.observer.fy_lpf)) < 85.0
+        )
+        if is_90_marg:
+            orig_cfg = self.cfg
+            self.cfg = replace(orig_cfg, adapt_u_hi_mag=0.50, out_hr_step2_sw_mag=0.50)
+            try:
+                u = self._compute_recovery_commands_core(ctrl, data, st, u_bal, dt).astype(np.float64)
+            finally:
+                self.cfg = orig_cfg
+        else:
+            u = self._compute_recovery_commands_core(ctrl, data, st, u_bal, dt).astype(np.float64)
+
+        # CF-Z4 baseline yaw damping strictly on _cfz4_hf_ob
+        if is_hf_ob and self._phase == "LAND_DS" and self._t_ho is None:
+            rot = data.xmat[self.pelvis_id].reshape(3, 3)
+            yaw_rad = float(np.arctan2(rot[1, 0], rot[0, 0]))
+            yaw_vel = float((rot @ data.qvel[3:6])[2])
+            hy_cmd = float(np.clip(-0.80 * yaw_rad - 0.14 * yaw_vel, -0.52, 0.52))
+            out_hy = self._act_ids[self.out_side][0]
+            tr_hy = self._act_ids[self.trail_side][0]
+            if self._seq in ("M30_BASE", "LAND_2") and (not self._e3_s3_active) and (not self._e3_s4_active):
+                u[out_hy] = hy_cmd
+                u[tr_hy] = hy_cmd
+
+        # CF-Z6 LAND_2 chatter-breaker midpoint pitch & 25 ms LPF
+        if chatter_guard and self._t_ho is None:
+            out = self.out_side
+            trail = self.trail_side
+            out_hy, out_hr, out_hp, out_k, out_ap, out_ar = self._act_ids[out]
+            tr_hy, tr_hr, tr_hp, tr_k, tr_ap, tr_ar = self._act_ids[trail]
+            out_sid = self.r_sole_id if out == "right" else self.l_sole_id
+            tr_sid = self.l_sole_id if trail == "left" else self.r_sole_id
+            out_sx = float(data.site_xpos[out_sid, 0])
+            tr_sx = float(data.site_xpos[tr_sid, 0])
+            com_x = float(st["com"][0])
+            com_vx = float(st["com_vel"][0])
+            rot = data.xmat[self.pelvis_id].reshape(3, 3)
+            pitch_rad = float(np.arcsin(np.clip(-rot[2, 0], -0.99, 0.99)))
+            pitch_vel = float(data.qvel[4])
+            x_mid = 0.5 * (tr_sx + out_sx) - 0.01
+            if self._cfz6_u_lpf is None:
+                self._cfz6_u_lpf = u.copy()
+            push_x_m = float(np.clip(1.4 * pitch_rad + 0.25 * pitch_vel + 2.0 * (com_x - x_mid) + 0.55 * com_vx, -0.55, 0.55))
+            u[out_hp] = float(np.clip(-0.50 * u[out_k] + push_x_m, -1.30, 0.75))
+            u[out_ap] = float(np.clip(-0.50 * u[out_k] + 1.8 * (com_x - x_mid) + 0.45 * com_vx + 0.6 * pitch_rad + 0.10 * pitch_vel, -0.75, 0.75))
+            u[tr_hp] = float(np.clip(-0.52 * u[tr_k] + 0.5 * push_x_m + 0.5 * pitch_rad, -1.30, 0.75))
+            u[tr_ap] = float(np.clip(-0.48 * u[tr_k] + 0.4 * (1.8 * (com_x - x_mid) + 0.45 * com_vx + 0.6 * pitch_rad), -0.75, 0.75))
+            alpha_f = 1.0 - math.exp(-dt / 0.025)
+            for ai in (out_hr, out_hp, out_k, out_ap, out_ar, tr_hr, tr_hp, tr_k, tr_ap, tr_ar):
+                self._cfz6_u_lpf[ai] = (1.0 - alpha_f) * self._cfz6_u_lpf[ai] + alpha_f * u[ai]
+                u[ai] = self._cfz6_u_lpf[ai]
+        else:
+            self._cfz6_u_lpf = None
+
+        # P4 extended LAND_DS yaw damping & backward C0 predictive ankle_roll barrier on _cfz4_hf_ob
+        if is_hf_ob and self._phase == "LAND_DS" and self._t_ho is None:
+            rot = data.xmat[self.pelvis_id].reshape(3, 3)
+            yaw_rad = float(np.arctan2(rot[1, 0], rot[0, 0]))
+            yaw_vel = float((rot @ data.qvel[3:6])[2])
+            out_hy = self._act_ids[self.out_side][0]
+            tr_hy = self._act_ids[self.trail_side][0]
+            if is_140f:
+                hy_cmd = float(np.clip(-1.10 * yaw_rad - 0.18 * yaw_vel, -0.52, 0.52))
+                if self._seq == "SWING_2":
+                    u[tr_hy] = hy_cmd
+                elif self._seq in ("M30_BASE", "TRAIL_PLACE", "TRANSFER_2", "LAND_2") and (not self._e3_s3_active) and (not self._e3_s4_active):
+                    u[out_hy] = hy_cmd
+                    u[tr_hy] = hy_cmd
+            elif is_140b:
+                hy_cmd = float(np.clip(-0.55 * yaw_rad - 0.12 * yaw_vel, -0.45, 0.45))
+                if self._seq in ("M30_BASE", "TRAIL_PLACE", "TRANSFER_2", "LAND_2"):
+                    u[out_hy] = hy_cmd
+                    u[tr_hy] = hy_cmd
+                for side in ("left", "right"):
+                    q_ar = float(data.qpos[self._qadrs[side][5]])
+                    qd_ar = float(data.qvel[self._dofadrs[side][5]])
+                    q_p = q_ar + 0.022 * qd_ar
+                    ai = self._act_ids[side][5]
+                    if q_p > 0.365:
+                        u[ai] = min(u[ai], max(-0.39, 0.39 - 11.0 * (q_p - 0.365)))
+                    elif q_p < -0.365:
+                        u[ai] = max(u[ai], min(0.39, -0.39 - 11.0 * (q_p + 0.365)))
+
+        return u.astype(np.float32)
+
+    def _compute_recovery_commands_core(self, ctrl, data: mujoco.MjData, st: dict, u_bal: np.ndarray, dt: float) -> np.ndarray:
         s = float(self.step_dir)  # -1.0 (-Y push, right steps) | +1.0 (+Y push, left steps)
         out = self.out_side
         trail = self.trail_side
@@ -2159,11 +2632,31 @@ class LateralPushRecovery:
                 ):
                     self._t_step2_contact = sim_t
 
+                # G3-P3-D2 Block D4 + B2_LOCK: Latched post-push LAND_2 y_mid stall-breaker
+                _d4_ob_short_bwd = False
+                _d4_ob_ramp_active = False
+                if (not self._parity_active) and self._seq == "LAND_2" and (not self._e3_s4_done):
+                    if self._sag_yield_launch:
+                        if self._t_ho is None and self.observer.push_ended:
+                            self._d4_post_push_land2_s += dt
+                        if self._d4_post_push_land2_s > 0.90:
+                            self._d4_mid_latched = True
+                    elif self._fx_pre_latched and abs(self._fx_pre_N) > 32.0:
+                        _d4_ob_short_bwd = bool(self._a1_short_skip and self._fx_pre_N < -32.0)
+                        if self._t_ho is None and self.observer.push_ended and self._fx_pre_N > 32.0:
+                            self._d4_post_push_land2_s += dt
+                        if _d4_ob_short_bwd or (self._d4_post_push_land2_s > 1.40):
+                            self._d4_mid_latched = True
+                        if self._d4_mid_latched:
+                            _d4_ob_ramp_active = True
+                elif self._seq != "LAND_2":
+                    self._d4_post_push_land2_s = 0.0
+
                 wt_tr = fz_trail / max(fz_trail + fz_out, 50.0)
                 x_tgt = wt_tr * tr_sx + (1.0 - wt_tr) * out_sx - 0.01
                 y_tgt_raw = (
                     0.5 * (tr_sy + out_sy)
-                    if self._e3_s4_done
+                    if (self._e3_s4_done or self._d4_mid_latched)
                     else ((out_sy - s * yoff) if self._seq == "M30_BASE" else ((wt_tr * tr_sy + (1.0 - wt_tr) * out_sy) - s * 0.05))
                 )
 
@@ -2376,6 +2869,14 @@ class LateralPushRecovery:
                         dhp_ob2 = float(np.clip(-k_sw2 * oblique_fx_eff - kvx_sw2 * com_vx, -0.40, 0.55))
                         u[out_hp] = float(np.clip(u[out_hp] + w_ob2 * dhp_ob2, -1.30, 0.75))
                         u[out_ap] = float(np.clip(u[out_ap] - 0.5 * w_ob2 * dhp_ob2, -0.75, 0.75))
+                    if self._sag_yield_launch and (not self._parity_active):
+                        # G3-P3-D2 / B2_LOCK: Stagger-aware backward SWING_2 velocity catch (0 ticks on non-staggered pushes)
+                        x_hip_s2 = float(data.xpos[self.pelvis_id, 0])
+                        if (com_vx < -0.05) or (x_hip_s2 - tr_sx > 0.04):
+                            w_s2 = 0.5 * (1.0 - math.cos(math.pi * min(1.0, s2 / 0.50)))
+                            dhp_st = float(np.clip(-1.60 * min(0.0, com_vx) + 0.65 * max(0.0, x_hip_s2 - tr_sx - 0.04), -0.35, 0.55))
+                            u[out_hp] = float(np.clip(u[out_hp] + w_s2 * dhp_st, -1.30, 0.75))
+                            u[out_ap] = float(np.clip(u[out_ap] - 0.50 * w_s2 * dhp_st, -0.75, 0.75))
 
                 elif self._seq == "LAND_2":
                     q_out_hr = float(data.qpos[out_q[1]])
@@ -2472,8 +2973,8 @@ class LateralPushRecovery:
                     )
                     if self._t_ho is None and heavy_ob_land2:
                         e3_busy = self._e3_s3_active or self._e3_s4_active
-                        e3_post_s4_wait = self._e3_s4_done and (
-                            self._e3_s4_post_t < self.cfg.e3_s4_ho_post_min_s
+                        e3_post_s4_wait = (self._e3_s4_done or self._d4_mid_latched) and (
+                            (self._e3_s4_done and self._e3_s4_post_t < self.cfg.e3_s4_ho_post_min_s)
                             or abs(com_vx) > self.cfg.e3_s4_ho_vx_max_mps
                         )
                         if e3_busy or e3_post_s4_wait:
@@ -2837,6 +3338,16 @@ class LateralPushRecovery:
                                         cap_s3 = float(self.cfg.e3_post_s3_sust_cap_rad)
                                         if s * u[out_hr] > cap_s3:
                                             u[out_hr] = float(s * cap_s3)
+
+                    # G3-P3-D2 Block D4: Post-push oblique LAND_2 knee-relaxation ramp when stall-breaker is latched
+                    if _d4_ob_ramp_active and self._t_ho is None and self.observer.push_ended:
+                        t_ramp_in = (self._t_seq - 0.35) if _d4_ob_short_bwd else (self._d4_post_push_land2_s - 1.40)
+                        if t_ramp_in > 0.0:
+                            dk_d4 = float(np.clip(0.08 * min(1.0, t_ramp_in / 0.40), 0.0, 0.08))
+                            u[out_k] = max(0.06, u[out_k] - dk_d4)
+                            u[out_hp] = float(np.clip(u[out_hp] + 0.5 * dk_d4, -1.30, 0.75))
+                            u[out_ap] = float(np.clip(u[out_ap] + 0.5 * dk_d4, -0.75, 0.75))
+                            u[tr_k] = min(1.50, u[tr_k] + 0.5 * dk_d4)
 
         # Smooth command slew when preempting out of HANDOFF_BLEND (no blend restart, zero jump)
         if self._preempt_slew_u0 is not None:
