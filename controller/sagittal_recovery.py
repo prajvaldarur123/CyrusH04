@@ -72,6 +72,32 @@ def _solve_leg_ik_2link(
     return q_hp, q_kn, q_ap
 
 
+def _hlm7_slew_lpf(
+    u: np.ndarray,
+    arm_ids: list,
+    buf_attr: str,
+    obj,
+    dt: float,
+    tau: float,
+    max_dps: float,
+) -> None:
+    """First-order LPF + symmetric angular rate limiter in native float64 for HLM-7 arm coordination."""
+    prev = getattr(obj, buf_attr, None)
+    cur = np.array([u[i] for i in arm_ids], dtype=np.float64)
+    if prev is None or len(prev) != len(arm_ids):
+        setattr(obj, buf_attr, cur.copy())
+        return
+    a = 1.0 - math.exp(-dt / max(tau, 1e-4))
+    mx = math.radians(max_dps) * dt
+    for k, ai in enumerate(arm_ids):
+        t = (1.0 - a) * prev[k] + a * cur[k]
+        du = t - prev[k]
+        if abs(du) > mx:
+            t = prev[k] + math.copysign(mx, du)
+        prev[k] = t
+        u[ai] = t
+
+
 @dataclass
 class SagittalRecoveryConfig:
     """Configuration for modular G3-P3-B3 sagittal stabilization and forward (+X) stepping."""
@@ -279,6 +305,7 @@ class SagittalPushRecovery:
         self.L1 = 0.400
         self.L2 = 0.340
         self.z_stand_drop = (self.L1 + self.L2) * math.cos(0.175)  # 0.7287 m
+        self._h7s_buf = None
 
         self.reset()
 
@@ -384,6 +411,7 @@ class SagittalPushRecovery:
         self._h6_blend_t = 0.0
         self._h6_cush_active = False
         self._h6_cor_active = False
+        self._h7s_buf = None
 
     @property
     def is_inactive(self) -> bool:
@@ -1466,6 +1494,99 @@ class SagittalPushRecovery:
         self._h6_u_prev = u.copy()
         return u.astype(np.float32)
 
+    def _apply_hlm7_arm_coordination(
+        self,
+        ctrl,
+        st: dict,
+        out: np.ndarray,
+        dt: float,
+        pelvis_pitch: float,
+        pitch_vel: float,
+        m_pre: str,
+        pt_pre: float,
+    ) -> np.ndarray:
+        """
+        Stage 4 HLM-7b (CF-H7-LOCK Components 1 & 2) coordinated sagittal arm counter-swing
+        & settling reach in native float64.
+        """
+        u = out.astype(np.float64)
+        arm_ids = [ctrl.act_map[nm] for nm in self._HLM5_ARM_ACT_NAMES if nm in ctrl.act_map]
+        if self.mode == "INACTIVE":
+            self._h7s_buf = np.array([u[i] for i in arm_ids], dtype=np.float64)
+            return out
+
+        elig = (
+            self.step_count <= 1
+            and self.bwd_step_count <= 1
+            and (not self._diag_active)
+            and (not self._wide_lat_entry)
+        )
+        if not elig:
+            self._h7s_buf = np.array([u[i] for i in arm_ids], dtype=np.float64)
+            return out
+
+        vx = float(st["com_vel"][0])
+        sw = self.swing_leg
+        r_sp_nom = float(ctrl.nominal_pose.get("right_shoulder_pitch_act", 0.05))
+        l_sp_nom = float(ctrl.nominal_pose.get("left_shoulder_pitch_act", 0.05))
+        r_sr_nom = float(ctrl.nominal_pose.get("right_shoulder_roll_act", -0.08))
+        l_sr_nom = float(ctrl.nominal_pose.get("left_shoulder_roll_act", +0.08))
+        r_el_nom = float(ctrl.nominal_pose.get("right_elbow_act", -0.25))
+        l_el_nom = float(ctrl.nominal_pose.get("left_elbow_act", -0.25))
+
+        if (m_pre == "LAND_SPLIT" and pt_pre >= 0.10 and abs(float(self.fx_lpf)) < 48.0) or m_pre in (
+            "SHIFT_TO_FRONT",
+            "CLOSE_SWING",
+            "CLOSE_SETTLE",
+            "HANDOFF_BLEND",
+        ):
+            sw_sig = 0.0
+            if m_pre == "LAND_SPLIT":
+                sw_sig = max(0.0, 1.0 - (pt_pre - 0.10) / 0.25) * 0.40
+            elif m_pre == "CLOSE_SWING":
+                sw_sig = -0.45 * math.sin(math.pi * min(1.0, self.phase_t / max(float(self.cfg.t_close), 1e-4)))
+            sgn_sw = +1.0 if sw == "right" else -1.0
+            sp_c = 0.12 * sw_sig
+            u[ctrl.act_map["right_shoulder_pitch_act"]] = float(
+                np.clip(u[ctrl.act_map["right_shoulder_pitch_act"]] + sgn_sw * sp_c, -1.50, 0.80)
+            )
+            u[ctrl.act_map["left_shoulder_pitch_act"]] = float(
+                np.clip(u[ctrl.act_map["left_shoulder_pitch_act"]] - sgn_sw * sp_c, -1.50, 0.80)
+            )
+            u[ctrl.act_map["right_shoulder_roll_act"]] = float(
+                np.clip(u[ctrl.act_map["right_shoulder_roll_act"]], -0.45, min(-0.04, r_sr_nom))
+            )
+            u[ctrl.act_map["left_shoulder_roll_act"]] = float(
+                np.clip(u[ctrl.act_map["left_shoulder_roll_act"]], max(+0.04, l_sr_nom), +0.45)
+            )
+            el_dyn = 0.12 * min(1.0, abs(vx) + 0.35 * abs(pitch_vel))
+            u[ctrl.act_map["right_elbow_act"]] = float(
+                np.clip(r_el_nom - el_dyn - 0.18 * max(0.0, -sgn_sw * sw_sig), -1.30, -0.10)
+            )
+            u[ctrl.act_map["left_elbow_act"]] = float(
+                np.clip(l_el_nom - el_dyn - 0.18 * max(0.0, +sgn_sw * sw_sig), -1.30, -0.10)
+            )
+            _hlm7_slew_lpf(u, arm_ids, "_h7s_buf", self, dt, tau=0.022, max_dps=320.0)
+
+        elif m_pre in ("BWD_CLOSE_SETTLE", "BWD_HANDOFF_BLEND"):
+            bilat = float(np.clip(0.28 * min(0.0, pelvis_pitch) - 0.16 * pitch_vel, -0.22, 0.18))
+            u[ctrl.act_map["right_shoulder_pitch_act"]] = float(np.clip(r_sp_nom + bilat, -1.35, 0.65))
+            u[ctrl.act_map["left_shoulder_pitch_act"]] = float(np.clip(l_sp_nom + bilat, -1.35, 0.65))
+            u[ctrl.act_map["right_shoulder_roll_act"]] = float(
+                np.clip(u[ctrl.act_map["right_shoulder_roll_act"]], -0.35, min(-0.04, r_sr_nom))
+            )
+            u[ctrl.act_map["left_shoulder_roll_act"]] = float(
+                np.clip(u[ctrl.act_map["left_shoulder_roll_act"]], max(+0.04, l_sr_nom), +0.35)
+            )
+            el_dyn = 0.14 * min(1.0, abs(vx) + 0.35 * abs(pitch_vel))
+            u[ctrl.act_map["right_elbow_act"]] = float(np.clip(r_el_nom - el_dyn, -1.30, -0.10))
+            u[ctrl.act_map["left_elbow_act"]] = float(np.clip(l_el_nom - el_dyn, -1.30, -0.10))
+            _hlm7_slew_lpf(u, arm_ids, "_h7s_buf", self, dt, tau=0.022, max_dps=320.0)
+        else:
+            self._h7s_buf = np.array([u[i] for i in arm_ids], dtype=np.float64)
+
+        return u
+
     def post_control_shape(
         self,
         ctrl,
@@ -1514,8 +1635,11 @@ class SagittalPushRecovery:
                 cop_des, support_center, cop_fb, support_valid, safe_x_max, cand_cop_x,
             )
         out = self._apply_hlm5_calm_coordination(ctrl, st, out, dt, m_pre, saved_sc)
-        return self._apply_hlm6_touchdown_compliance(
+        out = self._apply_hlm6_touchdown_compliance(
             ctrl, data, st, targets, dt, pelvis_roll, roll_vel, m_pre, pt_pre, out
+        )
+        return self._apply_hlm7_arm_coordination(
+            ctrl, st, out, dt, pelvis_pitch, pitch_vel, m_pre, pt_pre
         )
 
     def _post_control_shape_p12(

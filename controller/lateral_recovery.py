@@ -16,6 +16,11 @@ from typing import Callable, Optional, Tuple
 import mujoco
 import numpy as np
 
+try:
+    from controller.sagittal_recovery import _hlm7_slew_lpf
+except ModuleNotFoundError:
+    from cyrus.controller.sagittal_recovery import _hlm7_slew_lpf
+
 
 @dataclass(frozen=True)
 class LateralRecoveryConfig:
@@ -406,6 +411,14 @@ class LateralPushRecovery:
         "left_hip_yaw_act", "left_hip_roll_act", "left_hip_pitch_act",
         "left_knee_act", "left_ankle_pitch_act", "left_ankle_roll_act",
     )
+    _HLM7_ARM_ACT_NAMES = (
+        "right_shoulder_pitch_act",
+        "right_shoulder_roll_act",
+        "right_elbow_act",
+        "left_shoulder_pitch_act",
+        "left_shoulder_roll_act",
+        "left_elbow_act",
+    )
 
     def __init__(self, model: mujoco.MjModel, act_map: dict, cfg: Optional[LateralRecoveryConfig] = None):
         self.model = model
@@ -456,6 +469,8 @@ class LateralPushRecovery:
         self._cf_buf = np.zeros(6, dtype=np.float64)
 
         self.observer = LateralForceObserver(self.total_mass, self.cfg)
+        self._h7l_buf: Optional[np.ndarray] = None
+        self._h7l_active: list = []
         self.reset()
 
     def reset(self):
@@ -609,6 +624,8 @@ class LateralPushRecovery:
         self._tick_in_stage4: bool = False
         self._tick_trail_out_z_mm: float = float("nan")
         self._tick_dt: float = 0.0
+        self._h7l_buf: Optional[np.ndarray] = None
+        self._h7l_active: list = []
 
     # ------------------------------------------------------------------
     # Status properties
@@ -818,6 +835,8 @@ class LateralPushRecovery:
         self._lpf_prev_applied = None
         self._reset_wide_stance_ankle_lpf()
         self._tick_u_trim = 0.0
+        self._h7l_buf = None
+        self._h7l_active = []
         self._tick_in_stage4 = False
         self._tick_trail_out_z_mm = float("nan")
         self._retire_streak_s = 0.0
@@ -2369,6 +2388,60 @@ class LateralPushRecovery:
 
         return u.astype(np.float32)
 
+    def _finalize_hlm7_arm_stabilization(self, ctrl, u: np.ndarray, dt: float) -> np.ndarray:
+        """
+        Stage 4 HLM-7b (CF-H7-LOCK Component 3): pure-lateral LAND_DS inward ribcage
+        shoulder-roll barrier & event-triggered hysteretic arm spike damper in native float64.
+        """
+        arm_ids = [ctrl.act_map[nm] for nm in self._HLM7_ARM_ACT_NAMES if nm in ctrl.act_map]
+        avg_abs_fx_06_15 = (self._cfz4_pre_fx_sum / self._cfz4_pre_cnt) if self._cfz4_pre_cnt > 0 else 0.0
+        is_pure_lat = bool(
+            self._fx_pre_latched
+            and (abs(self._fx_pre_N) <= 32.0)
+            and (avg_abs_fx_06_15 <= 5.0)
+        )
+        if (
+            self._parity_active
+            or (not is_pure_lat)
+            or self._sag_yield_launch
+            or self.mode not in ("RECOVERY", "HANDOFF_BLEND")
+            or self._phase != "LAND_DS"
+        ):
+            self._h7l_buf = np.array([u[i] for i in arm_ids], dtype=np.float64)
+            self._h7l_active = [False] * len(arm_ids)
+            return u.astype(np.float32)
+
+        u[ctrl.act_map["right_shoulder_roll_act"]] = min(u[ctrl.act_map["right_shoulder_roll_act"]], -0.02)
+        u[ctrl.act_map["left_shoulder_roll_act"]] = max(u[ctrl.act_map["left_shoulder_roll_act"]], +0.02)
+
+        cur = np.array([u[i] for i in arm_ids], dtype=np.float64)
+        if self._h7l_buf is None or len(self._h7l_buf) != len(arm_ids):
+            self._h7l_buf = cur.copy()
+            self._h7l_active = [False] * len(arm_ids)
+            return u
+
+        if len(self._h7l_active) != len(arm_ids):
+            self._h7l_active = [False] * len(arm_ids)
+
+        trig_r = math.radians(4.0)
+        mx = math.radians(420.0) * dt
+        a = 1.0 - math.exp(-dt / 0.012)
+        for k, ai in enumerate(arm_ids):
+            if (not self._h7l_active[k]) and abs(cur[k] - self._h7l_buf[k]) > trig_r:
+                self._h7l_active[k] = True
+            if self._h7l_active[k]:
+                t = (1.0 - a) * self._h7l_buf[k] + a * cur[k]
+                du = t - self._h7l_buf[k]
+                if abs(du) > mx:
+                    t = self._h7l_buf[k] + math.copysign(mx, du)
+                u[ai] = t
+                self._h7l_buf[k] = t
+                if abs(cur[k] - t) <= 0.5 * mx:
+                    self._h7l_active[k] = False
+            else:
+                self._h7l_buf[k] = cur[k]
+        return u
+
     def _compute_recovery_commands_core(self, ctrl, data: mujoco.MjData, st: dict, u_bal: np.ndarray, dt: float) -> np.ndarray:
         s = float(self.step_dir)  # -1.0 (-Y push, right steps) | +1.0 (+Y push, left steps)
         out = self.out_side
@@ -2504,7 +2577,7 @@ class LateralPushRecovery:
                     self.trail_side = "left"
                     self._phase = "PRE"
                     self._seq = "M30_BASE"
-                return u.astype(np.float32)
+                return self._finalize_hlm7_arm_stabilization(ctrl, u, dt)
 
         # G3-P2-A1b: Latch observer push-ended state before LAND_2 for narrow-launch Step-2 skip & G2 headroom
         if (
@@ -3374,7 +3447,7 @@ class LateralPushRecovery:
                 self._preempt_slew_u0 = None
                 self._preempt_slew_elapsed = 0.0
 
-        return u.astype(np.float32)
+        return self._finalize_hlm7_arm_stabilization(ctrl, u, dt)
 
     def get_diagnostic_snapshot(self) -> dict:
         return {
