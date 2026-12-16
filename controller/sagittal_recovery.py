@@ -25,6 +25,7 @@ Architecture (G3-P3-B3):
        - Yields cleanly to `lateral_recovery` during POST_HO_SETTLE with 0 ms conflict.
 """
 
+from collections import deque
 from dataclasses import dataclass, replace
 import math
 import numpy as np
@@ -169,6 +170,14 @@ class SagittalRecoveryConfig:
     multi_lat_cp_margin: float = 0.075
     multi_sw_clear_arc: float = 0.032
 
+    # Stage 5 HLM-8 (CF-H8-1 & CF-H8-3): Impulsive observer fusion & transition re-arming
+    imp_obs_window_s: float = 0.038
+    imp_obs_f_2nd_N: float = 820.0
+    imp_obs_j_min_Ns: float = 13.5
+    split_early_phase_s: float = 1.25
+    split_early_push_end_s: float = 0.70
+    split_early_calm_s: float = 0.16
+
 
 class SagittalPushRecovery:
     """Modular sagittal balance enhancement (B1) + independent forward (+X, B3) & backward (-X, C2) stepping recovery."""
@@ -284,6 +293,19 @@ class SagittalPushRecovery:
         "left_ankle_roll_act",
     )
 
+    _HLM8_RC1_CORONAL_MODES = (
+        "HANDOFF_BLEND",
+        "BWD_HANDOFF_BLEND",
+        "POST_HO_SETTLE",
+    )
+    _HLM8_RC1_CORONAL_ACT_NAMES = (
+        "left_ankle_roll_act",
+        "right_ankle_roll_act",
+        "left_hip_roll_act",
+        "right_hip_roll_act",
+        "waist_roll_act",
+    )
+
     def __init__(self, model: mujoco.MjModel, cfg: SagittalRecoveryConfig = None):
         self.model = model
         self.cfg = cfg if cfg is not None else SagittalRecoveryConfig()
@@ -391,8 +413,31 @@ class SagittalPushRecovery:
         self._p2_aborted_sh = False
         self._p3_fwd_hi_t = 0.0
         self._p3_bwd_hi_t = 0.0
+        # Stage 5 HLM-8 runtime state (impulsive observer + CF-H8-3 re-arming/early split exit)
+        self._h8_sring = deque()
+        self._h8_v_prev = None
+        self.jx_36 = 0.0
+        self.jy_36 = 0.0
+        self.j_norm_36 = 0.0
+        self.f_2nd_36 = 0.0
+        self.imp_confirmed = False
+        self._h83_split_calm_t = 0.0
+        self._h83_rearm_streak = 0.0
+        self._h83_rearm_dir = 0
+        self._h83_pending_dir = 0
         self._reset_hlm5_state()
         self._reset_hlm6_state()
+        self._reset_hlm8_rc1_state()
+
+    def _reset_hlm8_rc1_state(self) -> None:
+        """Reset Step 5C RC-1 coronal stability state (M48 brief-loss hold + adaptive 25 ms LPF)."""
+        self._h8_rc1_u_prev = None
+        self._h8_rc1_cor_buf = None
+        self._h8_rc1_held_cor = None
+        self._h8_rc1_prev_sup_n = 2
+        self._h8_rc1_loss_t = 0.0
+        self._h8_rc1_resume_t = -1.0
+        self._h8_rc1_hold_active = False
 
     def _reset_hlm5_state(self) -> None:
         """Reset Stage 3 HLM-5 calm-closure smoothing buffers."""
@@ -478,6 +523,23 @@ class SagittalPushRecovery:
             if fz_tot <= 1000.0:
                 a_fy = 1.0 - math.exp(-dt / 0.18)
                 self._cfz2_fy_slow = (1.0 - a_fy) * self._cfz2_fy_slow + a_fy * float(self.fy_lpf)
+
+        # HLM-8 CF-H8-1: 38 ms impulsive impact boxcar (strictly gated <= 0.015 s to isolate 50 Hz evals)
+        if 1e-5 < dt <= 0.015:
+            sim_t = float(data.time)
+            fn = math.hypot(fx_raw, fy_raw)
+            self._h8_sring.append((sim_t, fx_raw * dt, fy_raw * dt, fn))
+            while len(self._h8_sring) > 1 and (sim_t - self._h8_sring[0][0]) > self.cfg.imp_obs_window_s:
+                self._h8_sring.popleft()
+            self.jx_36 = sum(x[1] for x in self._h8_sring)
+            self.jy_36 = sum(x[2] for x in self._h8_sring)
+            self.j_norm_36 = math.hypot(self.jx_36, self.jy_36)
+            fs_desc = sorted((x[3] for x in self._h8_sring), reverse=True)
+            self.f_2nd_36 = fs_desc[1] if len(fs_desc) >= 2 else 0.0
+            self.imp_confirmed = bool(
+                self.f_2nd_36 >= self.cfg.imp_obs_f_2nd_N
+                and self.j_norm_36 >= self.cfg.imp_obs_j_min_Ns
+            )
 
     def _is_hi_imp_ended(self) -> bool:
         """True after a strong diagonal impulse (|_fy_diag| > 110 N) has physically ended."""
@@ -879,6 +941,7 @@ class SagittalPushRecovery:
                     lat_rec._fx_pre_N = 0.0
                 return
             self._bwd_sus_t = 0.0
+            self._maybe_rearm_h83(data, st, dt, ctrl, lat_rec)
             return
 
         self._update_observer(data, st, dt)
@@ -891,6 +954,7 @@ class SagittalPushRecovery:
                 self._waist_ang_cmd = 0.0
                 self._sustained_push_t = 0.0
                 self._bwd_sus_t = 0.0
+                self._maybe_imp_trigger_h81(data, st, dt, bal_step_state, ctrl, lat_rec)
                 return
             # Yield immediately to lateral_recovery during POST_HO_SETTLE with 0 ms ownership conflict
             if self.mode == "POST_HO_SETTLE":
@@ -899,12 +963,15 @@ class SagittalPushRecovery:
                 self._diag_active = False
                 self._a2_diag_band = False
                 self._bwd_sus_t = 0.0
+                self._h83_rearm_streak = 0.0
+                self._h83_pending_dir = 0
                 self._reset_hlm5_state()
                 self._reset_hlm6_state()
                 return
 
         if self.mode != "INACTIVE":
             self._bwd_sus_t = 0.0
+            self._maybe_rearm_h83(data, st, dt, ctrl, lat_rec)
             return
 
         # Physical narrow-stance guard: never arm sagittal stabilization or stepping from a wide lateral stance
@@ -916,6 +983,7 @@ class SagittalPushRecovery:
             self._waist_ang_cmd = 0.0
             self._sustained_push_t = 0.0
             self._bwd_sus_t = 0.0
+            self._maybe_imp_trigger_h81(data, st, dt, bal_step_state, ctrl, lat_rec)
             return
 
         # --- 1. B1 Sagittal-Activity Gate (bit-exact 0-tick isolation on quiet / lateral / oblique) ---
@@ -949,10 +1017,12 @@ class SagittalPushRecovery:
         if not self._sag_armed:
             self._sustained_push_t = 0.0
             self._bwd_sus_t = 0.0
+            self._maybe_imp_trigger_h81(data, st, dt, bal_step_state, ctrl, lat_rec)
             return
 
         # --- 2. Forward (+X) Stepping Escalation Gate ---
         if bal_step_state != "IDLE" or not st["support_valid"]:
+            self._maybe_imp_trigger_h81(data, st, dt, bal_step_state, ctrl, lat_rec)
             return
 
         sb = st["support_bounds"]
@@ -1010,6 +1080,218 @@ class SagittalPushRecovery:
             or (mos_bwd < float(self.cfg.bwd_mos_dyn_slow) and vx < -0.08 and vx_bwd_dom)
         )
         if trig_bwd_sus or trig_bwd_dyn:
+            self._enter_backward_recovery(ctrl, data, st)
+            return
+
+        self._maybe_imp_trigger_h81(data, st, dt, bal_step_state, ctrl, lat_rec)
+
+    _H83_REARM_SETTLE_MODES = (
+        "CLOSE_SETTLE",
+        "BWD_CLOSE_SETTLE",
+        "HANDOFF_BLEND",
+        "BWD_HANDOFF_BLEND",
+        "POST_HO_SETTLE",
+    )
+    _H83_REARM_SHIFT_MODES = ("SHIFT_TO_FRONT", "BWD_SHIFT_TO_REAR")
+    _H83_AIRBORNE_SW_MODES = ("CLOSE_SWING", "BWD_CLOSE_SWING")
+
+    def _maybe_rearm_h83(self, data: mujoco.MjData, st: dict, dt: float, ctrl, lat_rec) -> None:
+        """
+        Stage 5 CF-H8-3: Active observer re-arming during closing/settling/shift modes, with
+        mid-air CLOSE_SWING/BWD_CLOSE_SWING hit latching (0 ms airborne interruption).
+        """
+        if dt <= 0.0 or dt > 0.015 or self.mode == "INACTIVE":
+            self._h83_rearm_streak = 0.0
+            self._h83_pending_dir = 0
+            return
+        if not self._lat_allows_sagittal(lat_rec):
+            self._h83_rearm_streak = 0.0
+            self._h83_pending_dir = 0
+            return
+        if (
+            self.mode not in self._H83_REARM_SETTLE_MODES
+            and self.mode not in self._H83_REARM_SHIFT_MODES
+            and self.mode not in self._H83_AIRBORNE_SW_MODES
+        ):
+            self._h83_rearm_streak = 0.0
+            return
+        if not st["support_valid"]:
+            return
+
+        rot = data.xmat[self.pelvis_id].reshape(3, 3)
+        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        fx_b = cy * float(self.fx_lpf) + sy * float(self.fy_lpf)
+        fy_b = -sy * float(self.fx_lpf) + cy * float(self.fy_lpf)
+        vx_b = cy * float(st["com_vel"][0]) + sy * float(st["com_vel"][1])
+        jx_b = cy * self.jx_36 + sy * self.jy_36
+        jy_b = -sy * self.jx_36 + cy * self.jy_36
+
+        # Decouple early shift-phase weight transfer recoil from CF-H8-1 impulse flag
+        imp_ok = self.imp_confirmed
+        if self.mode in self._H83_REARM_SHIFT_MODES and (self.phase_t < 0.14 or abs(float(st["com_vel"][0])) < 0.20):
+            imp_ok = False
+
+        sag_sig = (
+            (abs(fx_b) >= 165.0 and abs(fx_b) >= 1.25 * max(abs(fy_b), 1.0) and abs(vx_b) >= 0.12 and (fx_b * vx_b > 0.0))
+            or (imp_ok and abs(jx_b) >= 1.15 * max(abs(jy_b), 0.1) and abs(vx_b) >= 0.12 and (jx_b * vx_b > 0.0))
+        )
+        med_sig = (
+            (self.mode in self._H83_REARM_SETTLE_MODES)
+            and abs(fx_b) >= 115.0
+            and abs(fx_b) >= 1.35 * max(abs(fy_b), 1.0)
+            and abs(vx_b) >= 0.08
+            and (fx_b * vx_b > 0.0)
+        )
+
+        if sag_sig or med_sig:
+            sgn = 1 if ((fx_b if abs(fx_b) > 50.0 else jx_b) > 0.0) else -1
+            if sgn == self._h83_rearm_dir:
+                self._h83_rearm_streak += dt * (2.0 if sag_sig else 1.0)
+            else:
+                self._h83_rearm_dir = sgn
+                self._h83_rearm_streak = dt * (2.0 if sag_sig else 1.0)
+        else:
+            self._h83_rearm_streak = max(0.0, self._h83_rearm_streak - 2.0 * dt)
+
+        fz_l = float(st.get("fz_left", 0.0))
+        fz_r = float(st.get("fz_right", 0.0))
+        grounded_both = (fz_l >= 35.0 and fz_r >= 35.0)
+
+        if self.mode in self._H83_AIRBORNE_SW_MODES:
+            if self._h83_rearm_streak >= 0.024 - 1e-9:
+                self._h83_pending_dir = self._h83_rearm_dir
+            return
+
+        trig_dir = 0
+        if self._h83_pending_dir != 0 and grounded_both:
+            trig_dir = self._h83_pending_dir
+            self._h83_pending_dir = 0
+        elif self._h83_rearm_streak >= 0.024 - 1e-9 and (grounded_both or (fz_l + fz_r) > 280.0):
+            trig_dir = self._h83_rearm_dir
+
+        if trig_dir == 0:
+            return
+
+        sb = st["support_bounds"]
+        cp_x = float(st["capture_point"][0])
+        mos_f = (float(sb[1]) - cp_x) if sb is not None else 0.10
+        mos_b = (cp_x - float(sb[0])) if sb is not None else 0.10
+        need_act = (
+            (trig_dir > 0 and (vx_b >= 0.15 or mos_f < 0.055))
+            or (trig_dir < 0 and (vx_b <= -0.14 or mos_b < 0.060))
+        )
+        if not need_act:
+            return
+
+        self._h83_rearm_streak = 0.0
+        self._h83_rearm_dir = 0
+        if self.mode == "SHIFT_TO_FRONT":
+            if trig_dir > 0:
+                self.mode = "LAND_SPLIT"
+                self.phase_t = 0.18
+                self._land_settle_t = 0.0
+                self._push_ended_t = 0.0
+            else:
+                self._sag_armed = True
+                self._enter_backward_recovery(ctrl, data, st)
+        elif self.mode == "BWD_SHIFT_TO_REAR":
+            if trig_dir < 0:
+                self.mode = "BWD_LAND_SPLIT"
+                self.phase_t = 0.18
+                self._bwd_land_calm_t = 0.0
+                self._bwd_push_ended_t = 0.0
+            else:
+                self._sag_armed = True
+                self._enter_forward_recovery(ctrl, data, st)
+        else:
+            self._calm_t = 0.0
+            self._sag_armed = True
+            self._reset_hlm5_state()
+            self._reset_hlm6_state()
+            if trig_dir > 0:
+                self._enter_forward_recovery(ctrl, data, st)
+            else:
+                self._enter_backward_recovery(ctrl, data, st)
+
+    def _maybe_imp_trigger_h81(self, data: mujoco.MjData, st: dict, dt: float, bal_step_state: str, ctrl, lat_rec) -> None:
+        """
+        Stage 5 CF-H8-1: Short-duration impulsive sagittal entry when observer detects
+        high-rate ball impact, including grounded BAL/SWING-LAND and wide-stance preemption.
+        """
+        if dt <= 0.0 or dt > 0.015 or (not self.imp_confirmed) or self.mode != "INACTIVE" or (not st["support_valid"]):
+            return
+        rot = data.xmat[self.pelvis_id].reshape(3, 3)
+        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        jx_b = cy * self.jx_36 + sy * self.jy_36
+        jy_b = -sy * self.jx_36 + cy * self.jy_36
+        vx_b = cy * float(st["com_vel"][0]) + sy * float(st["com_vel"][1])
+        sag_dom_imp = (jx_b > 0.0 and jx_b >= 0.85 * abs(jy_b)) or (jx_b < 0.0 and abs(jx_b) >= 1.25 * max(abs(jy_b), 0.1))
+        if not sag_dom_imp:
+            return
+
+        fz_l = float(st.get("fz_left", 0.0))
+        fz_r = float(st.get("fz_right", 0.0))
+        both_on_floor = (min(fz_l, fz_r) >= 25.0)
+        if bal_step_state != "IDLE":
+            if ctrl is not None and (bal_step_state == "LAND" or both_on_floor):
+                ctrl.step_state = "IDLE"
+                ctrl.swing_leg = None
+                ctrl.step_timer = 0.0
+            else:
+                return
+
+        stance_y = abs(float(data.site_xpos[self.l_sole_id, 1]) - float(data.site_xpos[self.r_sole_id, 1]))
+        if (not self._lat_allows_sagittal(lat_rec)) or stance_y > 0.30:
+            if lat_rec is not None and lat_rec.mode in ("INACTIVE", "HANDOFF_BLEND", "POST_HO_SETTLE", "RELEASE_CLEANUP"):
+                if ctrl is not None and lat_rec._base_nominal_pose is not None:
+                    for k_n, v_n in lat_rec._base_nominal_pose.items():
+                        if k_n in ctrl.nominal_pose:
+                            ctrl.nominal_pose[k_n] = float(v_n)
+                lat_rec._clear_post_ho_runtime_state()
+                lat_rec.mode = "INACTIVE"
+                lat_rec.stance_state = "NARROW"
+                lat_rec.step_dir = 0
+                lat_rec._phase = "PRE"
+                lat_rec._seq = "M30_BASE"
+                lat_rec._t_ho = None
+                lat_rec._cfz4_lat2sag_req = 0
+                lat_rec._cfz4_lat2sag_t = 0.0
+                self._sag_armed = True
+                if jx_b > 0.0 and vx_b > 0.10:
+                    self._enter_forward_recovery(ctrl, data, st)
+                elif jx_b < 0.0 and vx_b < -0.10:
+                    self._enter_backward_recovery(ctrl, data, st)
+                else:
+                    return
+                if stance_y > 0.30:
+                    self._wide_lat_entry = True
+                    self._diag_active = False
+                    self._fy_diag = 0.0
+                    self._a2_diag_band = False
+                    self._yaw_ref = 0.0
+                    if fz_l >= fz_r:
+                        self.stance_leg, self.swing_leg = "left", "right"
+                    else:
+                        self.stance_leg, self.swing_leg = "right", "left"
+                    sw_sid = self.r_sole_id if self.swing_leg == "right" else self.l_sole_id
+                    st_sid = self.l_sole_id if self.swing_leg == "right" else self.r_sole_id
+                    self._x_swing_0 = float(data.site_xpos[sw_sid, 0])
+                    self._y_swing_0 = float(data.site_xpos[sw_sid, 1])
+                    self._x_stance_0 = float(data.site_xpos[st_sid, 0])
+                return
+            return
+
+        if jx_b > 0.0 and vx_b > 0.16:
+            self._sag_armed = True
+            if abs(self.jy_36) >= 4.0 and abs(self.fy_lpf) < 18.0:
+                self.fy_lpf = math.copysign(max(24.0, abs(self.jy_36) / 0.12), self.jy_36)
+            self._enter_forward_recovery(ctrl, data, st)
+        elif jx_b < 0.0 and vx_b < -0.14:
+            self._sag_armed = True
+            if abs(self.jy_36) >= 4.0 and abs(self.fy_lpf) < 18.0:
+                self.fy_lpf = math.copysign(max(24.0, abs(self.jy_36) / 0.12), self.jy_36)
             self._enter_backward_recovery(ctrl, data, st)
 
     def _select_diag_leg_and_latch(self):
@@ -1582,6 +1864,12 @@ class SagittalPushRecovery:
             u[ctrl.act_map["right_elbow_act"]] = float(np.clip(r_el_nom - el_dyn, -1.30, -0.10))
             u[ctrl.act_map["left_elbow_act"]] = float(np.clip(l_el_nom - el_dyn, -1.30, -0.10))
             _hlm7_slew_lpf(u, arm_ids, "_h7s_buf", self, dt, tau=0.022, max_dps=320.0)
+        elif m_pre == "BWD_SHIFT_TO_REAR" and dt <= 0.015:
+            # Stage 5 CF-H8-2: Restricted ribcage safety & arm slew ONLY in non-diagonal BWD_SHIFT_TO_REAR
+            # (leaves BWD_LAND_SPLIT untouched so staggered -110X->+105Y and C2 -115 preserve 463/463)
+            u[ctrl.act_map["right_shoulder_roll_act"]] = min(float(u[ctrl.act_map["right_shoulder_roll_act"]]), -0.02)
+            u[ctrl.act_map["left_shoulder_roll_act"]] = max(float(u[ctrl.act_map["left_shoulder_roll_act"]]), +0.02)
+            _hlm7_slew_lpf(u, arm_ids, "_h7s_buf", self, dt, tau=0.016, max_dps=320.0)
         else:
             self._h7s_buf = np.array([u[i] for i in arm_ids], dtype=np.float64)
 
@@ -1638,9 +1926,90 @@ class SagittalPushRecovery:
         out = self._apply_hlm6_touchdown_compliance(
             ctrl, data, st, targets, dt, pelvis_roll, roll_vel, m_pre, pt_pre, out
         )
-        return self._apply_hlm7_arm_coordination(
+        out = self._apply_hlm7_arm_coordination(
             ctrl, st, out, dt, pelvis_pitch, pitch_vel, m_pre, pt_pre
         )
+        return self._apply_hlm8_rc1_coronal_stability(ctrl, st, targets, out, dt, m_pre)
+
+    def _apply_hlm8_rc1_coronal_stability(
+        self,
+        ctrl,
+        st: dict,
+        targets_in: np.ndarray,
+        out: np.ndarray,
+        dt: float,
+        m_pre: str,
+    ) -> np.ndarray:
+        """
+        Step 5C RC-1 (CF_RC1_25_AD): NARROW-stance coronal brief-loss (< 12 ms) hold
+        and adaptive 25 ms coronal LPF (8 ms fast-bypass under external lateral load/impulse)
+        on hip_roll, ankle_roll, and waist_roll strictly during HANDOFF_BLEND,
+        BWD_HANDOFF_BLEND, and POST_HO_SETTLE when ctrl.step_state == "IDLE" and dt <= 0.015 s.
+        """
+        if dt > 0.015 or dt <= 0.0:
+            return out
+
+        u = np.asarray(out, dtype=np.float64).copy()
+        if self._h8_rc1_u_prev is None:
+            self._h8_rc1_u_prev = np.asarray(targets_in, dtype=np.float64).copy()
+
+        cor_ids = [ctrl.act_map[nm] for nm in self._HLM8_RC1_CORONAL_ACT_NAMES if nm in ctrl.act_map]
+        if not cor_ids:
+            self._h8_rc1_u_prev = u.copy()
+            return u.astype(np.float32)
+
+        if m_pre in self._HLM8_RC1_CORONAL_MODES and ctrl.step_state == "IDLE":
+            sup_n = len(st["supporting_feet"]) if st["support_valid"] else 0
+            cur_cor = np.array([u[ai] for ai in cor_ids], dtype=np.float64)
+            if sup_n == 2:
+                if self._h8_rc1_hold_active:
+                    self._h8_rc1_hold_active = False
+                    self._h8_rc1_resume_t = 0.0
+                if 0.0 <= self._h8_rc1_resume_t < 0.016 - 1e-9 and self._h8_rc1_held_cor is not None:
+                    self._h8_rc1_resume_t += dt
+                    s_r = min(1.0, self._h8_rc1_resume_t / 0.016)
+                    w_r = 0.5 * (1.0 - math.cos(math.pi * s_r))
+                    cur_cor = (1.0 - w_r) * self._h8_rc1_held_cor + w_r * cur_cor
+                    if self._h8_rc1_resume_t >= 0.016 - 1e-9:
+                        self._h8_rc1_resume_t = -1.0
+                else:
+                    self._h8_rc1_held_cor = cur_cor.copy()
+                self._h8_rc1_loss_t = 0.0
+            elif sup_n == 1 and self._h8_rc1_held_cor is not None:
+                if self._h8_rc1_prev_sup_n == 2 or self._h8_rc1_hold_active:
+                    self._h8_rc1_loss_t += dt
+                    if self._h8_rc1_loss_t < 0.012 - 1e-9:
+                        self._h8_rc1_hold_active = True
+                        self._h8_rc1_resume_t = -1.0
+                        cur_cor = self._h8_rc1_held_cor.copy()
+                    else:
+                        self._h8_rc1_hold_active = False
+            else:
+                self._h8_rc1_hold_active = False
+                self._h8_rc1_loss_t = 0.0
+                self._h8_rc1_resume_t = -1.0
+            self._h8_rc1_prev_sup_n = sup_n
+            for k_i, ai in enumerate(cor_ids):
+                u[ai] = cur_cor[k_i]
+
+            ext_lat = abs(float(self.fy_lpf)) > 40.0 or float(self.j_norm_36) > 5.0
+            tau_eff = 0.008 if ext_lat else 0.025
+            if self._h8_rc1_cor_buf is None:
+                self._h8_rc1_cor_buf = np.array([self._h8_rc1_u_prev[ai] for ai in cor_ids], dtype=np.float64)
+            a_c = 1.0 - math.exp(-dt / tau_eff)
+            self._h8_rc1_cor_buf = (1.0 - a_c) * self._h8_rc1_cor_buf + a_c * np.array([u[ai] for ai in cor_ids], dtype=np.float64)
+            for k_i, ai in enumerate(cor_ids):
+                u[ai] = float(self._h8_rc1_cor_buf[k_i])
+        else:
+            self._h8_rc1_cor_buf = np.array([u[ai] for ai in cor_ids], dtype=np.float64)
+            self._h8_rc1_held_cor = self._h8_rc1_cor_buf.copy()
+            self._h8_rc1_hold_active = False
+            self._h8_rc1_loss_t = 0.0
+            self._h8_rc1_resume_t = -1.0
+            self._h8_rc1_prev_sup_n = len(st["supporting_feet"]) if st["support_valid"] else 0
+
+        self._h8_rc1_u_prev = u.copy()
+        return u.astype(np.float32)
 
     def _post_control_shape_p12(
         self,
@@ -2660,7 +3029,28 @@ class SagittalPushRecovery:
             else:
                 self._land_settle_t = 0.0
 
-            if self._land_settle_t >= 0.12 or (self.phase_t >= 2.2 and self._push_ended_t >= 0.25 and both_grounded):
+            x_lo, x_hi = min(x_sw, x_st) - 0.02, max(x_sw, x_st) + 0.02
+            cp_inside = (x_lo <= cp_x <= x_hi) and (x_lo <= float(com[0]) <= x_hi)
+            early_calm_fwd = (
+                (0.0 < dt <= 0.015)
+                and (not self._diag_active)
+                and (not self._wide_lat_entry)
+                and self.phase_t >= self.cfg.split_early_phase_s
+                and self._push_ended_t >= self.cfg.split_early_push_end_s
+                and fz_sw > 100.0 and fz_st > 100.0
+                and cp_inside
+                and abs(vx) < 0.11 and abs(vy) < 0.12
+                and abs(pelvis_roll) < 0.085
+                and abs(roll_vel) < 0.35 and abs(pitch_vel) < 0.35
+            )
+            self._h83_split_calm_t = (
+                (self._h83_split_calm_t + dt) if early_calm_fwd else max(0.0, self._h83_split_calm_t - 2.0 * dt)
+            )
+            if (
+                self._land_settle_t >= 0.12
+                or (self.phase_t >= 2.2 and self._push_ended_t >= 0.25 and both_grounded)
+                or self._h83_split_calm_t >= self.cfg.split_early_calm_s - 1e-9
+            ):
                 # Adaptive closure anchor: keep whichever foot is closer to CoM as anchor (sw)
                 if abs(float(com[0]) - x_st) + 0.015 < abs(float(com[0]) - x_sw):
                     self.swing_leg, self.stance_leg = st_leg, sw
@@ -2674,6 +3064,7 @@ class SagittalPushRecovery:
                 self._shift_hold_t = 0.0
                 self._shift_x_start = float(com[0])
                 self._shift_y_start = float(com[1])
+                self._h83_split_calm_t = 0.0
 
         # =====================================================================
         # PHASE 4: SHIFT_TO_FRONT — Shift CoM strictly inside anchor foot sole
@@ -3395,13 +3786,34 @@ class SagittalPushRecovery:
             else:
                 self._bwd_land_calm_t = max(0.0, self._bwd_land_calm_t - dt)
 
-            if self.phase_t >= 0.35 and (self._bwd_land_calm_t >= 0.12 or (self.phase_t >= 2.2 and both_grounded)):
+            x_lo, x_hi = min(x_sw, x_st) - 0.02, max(x_sw, x_st) + 0.02
+            cp_inside = (x_lo <= cp_x <= x_hi) and (x_lo <= float(com[0]) <= x_hi)
+            early_calm_bwd = (
+                (0.0 < dt <= 0.015)
+                and (not self._diag_active)
+                and (not self._wide_lat_entry)
+                and self.phase_t >= (self.cfg.split_early_phase_s + 0.05)
+                and self._bwd_push_ended_t >= self.cfg.split_early_push_end_s
+                and fz_sw > 100.0 and fz_st > 100.0
+                and cp_inside
+                and abs(vx) < 0.11 and abs(vy) < 0.12
+                and abs(pelvis_roll) < 0.085
+                and abs(roll_vel) < 0.35 and abs(pitch_vel) < 0.35
+            )
+            self._h83_split_calm_t = (
+                (self._h83_split_calm_t + dt) if early_calm_bwd else max(0.0, self._h83_split_calm_t - 2.0 * dt)
+            )
+            if (
+                (self.phase_t >= 0.35 and (self._bwd_land_calm_t >= 0.12 or (self.phase_t >= 2.2 and both_grounded)))
+                or self._h83_split_calm_t >= self.cfg.split_early_calm_s - 1e-9
+            ):
                 if abs(float(com[0]) - x_st) < abs(float(com[0]) - x_sw) - 0.045:
                     self.swing_leg, self.stance_leg = self.stance_leg, self.swing_leg
                 self.mode = "BWD_SHIFT_TO_REAR"
                 self.phase_t = 0.0
                 self._shift_x_start = float(com[0])
                 self._shift_y_start = float(com[1])
+                self._h83_split_calm_t = 0.0
 
         # PHASE 4: BWD_SHIFT_TO_REAR — Smooth weight transfer inside anchor sole
         elif self.mode == "BWD_SHIFT_TO_REAR":

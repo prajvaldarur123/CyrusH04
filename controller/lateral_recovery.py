@@ -232,6 +232,11 @@ class LateralRecoveryConfig:
     a2_hf_fy_t_hi_s: float = 0.15             # Grounded PRE lateral force averaging window end (s)
     a2_hf_fy_thresh_N: float = 122.5          # High-force threshold on avg(s*fy_lpf) (inactive on <=122 N)
     a2_hf_t_shift_s: float = 0.250            # Advance t_trig (0.40->0.15s) & t_trail_start (0.74->0.49s) when active
+    # Stage 5 HLM-8 (CF-H8-1): Short-duration impulsive impact observer fusion
+    imp_obs_window_s: float = 0.038           # 38 ms sliding impulse boxcar horizon (s)
+    imp_obs_f_2nd_N: float = 820.0            # 2nd-highest sample force threshold rejecting 1-tick & <=380N slow pushes (N)
+    imp_obs_j_min_Ns: float = 13.5            # Minimum 38 ms linear impulse norm for fast trigger (N*s)
+    imp_obs_t_trig_s: float = 0.120           # Earlier impulsive PRE escalation trigger relative to onset (s)
 
 
 def _rhp_smooth_td(s: float) -> float:
@@ -282,6 +287,13 @@ class LateralForceObserver:
         self._detect_streak_s: float = 0.0
         self._end_streak_s: float = 0.0
         self._history: deque = deque()
+        self._h8_ring: deque = deque()
+        self.jx_36: float = 0.0
+        self.jy_36: float = 0.0
+        self.j_norm_36: float = 0.0
+        self.f_2nd_36: float = 0.0
+        self.imp_confirmed: bool = False
+        self._h8_yaw: float = 0.0
 
     def update(
         self,
@@ -314,6 +326,21 @@ class LateralForceObserver:
             self._end_streak_s += max(0.0, dt)
         else:
             self._end_streak_s = 0.0
+
+        if 0.0 < dt <= self.cfg.max_ctrl_dt_s:
+            fn = math.hypot(self.fx_raw, self.fy_raw)
+            self._h8_ring.append((float(sim_t), self.fx_raw * dt, self.fy_raw * dt, fn))
+            while len(self._h8_ring) > 1 and (sim_t - self._h8_ring[0][0]) > self.cfg.imp_obs_window_s:
+                self._h8_ring.popleft()
+            self.jx_36 = sum(x[1] for x in self._h8_ring)
+            self.jy_36 = sum(x[2] for x in self._h8_ring)
+            self.j_norm_36 = math.hypot(self.jx_36, self.jy_36)
+            fs_desc = sorted((x[3] for x in self._h8_ring), reverse=True)
+            self.f_2nd_36 = fs_desc[1] if len(fs_desc) >= 2 else 0.0
+            self.imp_confirmed = bool(
+                self.f_2nd_36 >= self.cfg.imp_obs_f_2nd_N
+                and self.j_norm_36 >= self.cfg.imp_obs_j_min_Ns
+            )
 
         return self.fx_lpf, self.fy_lpf
 
@@ -357,9 +384,25 @@ class LateralForceObserver:
             self._detect_streak_s = 0.0
 
         if self._detect_streak_s >= self.cfg.detect_persist_s - 1e-9:
+            # When twisted > 8 deg after prior step, protect body-frame +X dominant hits from world LAT steal
+            if abs(self._h8_yaw) > 0.14:
+                cy, sy = math.cos(self._h8_yaw), math.sin(self._h8_yaw)
+                fx_b = cy * self.fx_lpf + sy * self.fy_lpf
+                fy_b = -sy * self.fx_lpf + cy * self.fy_lpf
+                if fx_b > 0.0 and fx_b >= 0.85 * abs(fy_b):
+                    return False, 0, sim_t
             t_onset_est = self._estimate_onset_time(sim_t, cand_dir)
             self._detect_streak_s = 0.0
             return True, cand_dir, t_onset_est
+
+        if self.imp_confirmed:
+            cy, sy = math.cos(self._h8_yaw), math.sin(self._h8_yaw)
+            jx_b = cy * self.jx_36 + sy * self.jy_36
+            jy_b = -sy * self.jx_36 + cy * self.jy_36
+            if abs(jy_b) >= 1.25 * max(abs(jx_b), 0.1):
+                cand_imp = 1 if self.jy_36 > 0.0 else -1
+                if (cand_imp * com_vel_y) >= 0.05:
+                    return True, cand_imp, max(0.0, sim_t - 0.025)
 
         return False, 0, sim_t
 
@@ -867,6 +910,9 @@ class LateralPushRecovery:
         self._cfz4_lat2sag_t = 0.0
         self._cfz4_lat2sag_req = 0
         self._cfz6_u_lpf = None
+        self._h8_imp_latched = False
+        self._h8_imp_jy = 0.0
+        self._h8_land_sag_esc_t = 0.0
 
     def _reset_e3_state(self):
         """Resets G3-P2-E3 heavy-oblique Step-3/Step-4 runtime and telemetry state."""
@@ -1246,6 +1292,15 @@ class LateralPushRecovery:
         self._stage2_quiet_s = 0.0
         self._retire_streak_s = 0.0
         self._yield_relax_active = False
+        self._h8_imp_latched = bool(getattr(self.observer, "imp_confirmed", False))
+        self._h8_imp_jy = float(getattr(self.observer, "jy_36", 0.0))
+        self._h8_land_sag_esc_t = 0.0
+        if self._h8_imp_latched and abs(float(getattr(self.observer, "jx_36", 0.0))) > 2.0:
+            jx = float(self.observer.jx_36)
+            fx_equiv = math.copysign(min(140.0, abs(jx) / 0.12), jx)
+            if abs(fx_equiv) > abs(self._fx_pre_N):
+                self._fx_pre_N = fx_equiv
+                self._fx_pre_latched = True
 
     def observe_and_maybe_trigger(self, data: mujoco.MjData, st: dict, dt: float, step_state: str, ctrl=None):
         """
@@ -1322,6 +1377,8 @@ class LateralPushRecovery:
         Core pure-physics lateral force observer update and G3-P2-B Rev 2.1 start / preemption machine.
         """
         sim_t = float(data.time)
+        rot_obs = data.xmat[self.pelvis_id].reshape(3, 3)
+        self.observer._h8_yaw = math.atan2(float(rot_obs[1, 0]), float(rot_obs[0, 0]))
         fx_l, fy_l, _, fx_r, fy_r, _, _, _ = self._measure_foot_forces_xy_z(data)
         self.observer.update(sim_t, dt, st["com_vel"], fx_l + fx_r, fy_l + fy_r)
 
@@ -1437,6 +1494,86 @@ class LateralPushRecovery:
                     self._preempt_count += 1
                     self._retire_active_recovery_for_preempt(ctrl, from_blend=from_blend)
                     self._activate(step_dir=same_dir, t_onset=t_ons, t_detect=sim_t, ctrl=ctrl, data=data)
+                    return
+
+        # HLM-8 CF-H8-1: Impulsive runaway catch, LAND_DS->SAG escape, wide -45d trigger & BAL/SWING-LAND preemption
+        if dt <= 0.0 or dt > self.cfg.max_ctrl_dt_s:
+            return
+        cy, sy = math.cos(self.observer._h8_yaw), math.sin(self.observer._h8_yaw)
+        jx_w = float(self.observer.jx_36)
+        jy_w = float(self.observer.jy_36)
+        jx_b = cy * jx_w + sy * jy_w
+        jy_b = -sy * jx_w + cy * jy_w
+        vx_w = float(st["com_vel"][0])
+        vy_w = float(st["com_vel"][1])
+        vx_b = cy * vx_w + sy * vy_w
+        vy_b = -sy * vx_w + cy * vy_w
+        mos_c = float(st.get("mos_coronal", 1.0))
+        mos_s = float(st.get("mos_sagittal", 1.0))
+
+        # 1. Runaway BAL/IDLE velocity/MoS lateral catch (stops post-lat BAL/SWING hop loops)
+        if self.mode == "INACTIVE" and step_state == "IDLE" and st["support_valid"]:
+            if abs(vy_w) >= 0.28 and mos_c < -0.025:
+                s_run = 1 if vy_w > 0.0 else -1
+                if self.stance_state == "NARROW":
+                    self._activate(step_dir=s_run, t_onset=sim_t - 0.05, t_detect=sim_t, ctrl=ctrl, data=data)
+                    self._h8_imp_latched = True
+                    return
+                elif self._can_safely_launch_recovery(data, st, s_run):
+                    self._preempt_count += 1
+                    self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
+                    self._activate(step_dir=s_run, t_onset=sim_t - 0.05, t_detect=sim_t, ctrl=ctrl, data=data)
+                    self._h8_imp_latched = True
+                    return
+
+        # 2. Grounded LAT/LAND_DS post-push sagittal-escape yield
+        if (
+            self.mode == "RECOVERY"
+            and self._phase == "LAND_DS"
+            and self.observer.push_ended
+            and self._t_ho is None
+            and min(float(st.get("fz_left", 0.0)), float(st.get("fz_right", 0.0))) > 80.0
+        ):
+            if abs(vx_b) >= 0.34 and abs(vx_b) >= 1.25 * max(abs(vy_b), 0.05) and mos_s < 0.0:
+                self._h8_land_sag_esc_t += dt
+                if self._h8_land_sag_esc_t >= 0.024 - 1e-9:
+                    self._cfz4_lat2sag_req = 1 if vx_w > 0.0 else -1
+                    return
+            else:
+                self._h8_land_sag_esc_t = 0.0
+
+        # 3. Wide-stance & POST_HO_SETTLE impulse trigger (lateral or -45d diagonal hits)
+        imp_ok = bool(self.observer.imp_confirmed)
+        if imp_ok and step_state == "IDLE":
+            if (self.mode == "INACTIVE" and self.stance_state == "WIDE") or (
+                self.mode in ("HANDOFF_BLEND", "POST_HO_SETTLE", "RELEASE_CLEANUP")
+            ):
+                ratio_yx_b = abs(jy_b) / max(abs(jx_b), 0.1)
+                if ratio_yx_b >= 1.10 or (jx_b < 0.0 and ratio_yx_b >= 0.45):
+                    s_dir = 1 if jy_w > 0.0 else -1
+                    if (s_dir * vy_w >= 0.03 or abs(jy_w) >= 4.0) and self._can_safely_launch_recovery(data, st, s_dir):
+                        from_blend = (self.mode == "HANDOFF_BLEND")
+                        self._preempt_count += 1
+                        self._retire_active_recovery_for_preempt(ctrl, from_blend=from_blend)
+                        self._activate(step_dir=s_dir, t_onset=sim_t - 0.025, t_detect=sim_t, ctrl=ctrl, data=data)
+                        return
+
+        # 4. Grounded BAL/SWING & BAL/LAND preemption on lateral impulse or runaway hop loop
+        if ctrl is not None and step_state in ("SWING", "LAND") and self.mode in ("INACTIVE", "POST_HO_SETTLE", "RELEASE_CLEANUP"):
+            both_on_floor = min(float(st.get("fz_left", 0.0)), float(st.get("fz_right", 0.0))) >= 25.0
+            imp_lat_dom = imp_ok and (abs(jy_b) >= 1.15 * max(abs(jx_b), 0.1)) and (abs(vy_w) >= 0.08)
+            runaway_lat = (abs(vy_w) >= 0.34 and mos_c < -0.045 and both_on_floor)
+            if (imp_lat_dom and (step_state == "LAND" or both_on_floor)) or runaway_lat:
+                s_dir = 1 if (jy_w if imp_lat_dom else vy_w) > 0.0 else -1
+                if (self.stance_state == "NARROW" and self.mode == "INACTIVE") or self._can_safely_launch_recovery(data, st, s_dir):
+                    ctrl.step_state = "IDLE"
+                    ctrl.swing_leg = None
+                    ctrl.step_timer = 0.0
+                    if self.mode != "INACTIVE" or self.stance_state == "WIDE":
+                        self._preempt_count += 1
+                        self._retire_active_recovery_for_preempt(ctrl, from_blend=False)
+                    self._activate(step_dir=s_dir, t_onset=sim_t - (0.04 if runaway_lat else 0.025), t_detect=sim_t, ctrl=ctrl, data=data)
+                    self._h8_imp_latched = True
                     return
 
     def apply_swing_debounce(self, st: dict, dt: float, step_state: str, fz_exit: float):
@@ -2448,6 +2585,18 @@ class LateralPushRecovery:
         trail = self.trail_side
         sim_t = float(data.time)
         t_el = sim_t - self._t_onset
+
+        # HLM-8 CF-H8-1: Accelerated PRE escalation when triggered by confirmed high-rate ball impulse
+        if (not self._parity_active) and self._phase == "PRE" and self._h8_imp_latched:
+            vy_out = s * float(st["com_vel"][1])
+            if (t_el >= self.cfg.imp_obs_t_trig_s - 1e-9) and (
+                vy_out >= 0.05 or abs(self._h8_imp_jy) >= self.cfg.imp_obs_j_min_Ns
+            ):
+                self._a2_hf_active = True
+                t_trig_eff_orig = self.cfg.t_trig_s - self.cfg.a2_hf_t_shift_s
+                if t_el < t_trig_eff_orig - 1e-9:
+                    self._t_onset = sim_t - t_trig_eff_orig
+                    t_el = sim_t - self._t_onset
 
         u = u_bal.copy().astype(np.float64)
 
